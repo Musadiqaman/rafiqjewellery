@@ -26,6 +26,8 @@ export function Settings({ user, shop }) {
     [tab, setTab] = useState(admin ? 'shop' : 'activity'),
     [form, setForm] = useState({
       ...shop,
+      entryBlockStartTime: shop.entryBlockStartTime || '',
+      entryBlockEndTime: shop.entryBlockEndTime || '',
       affidavitTemplate: shop.affidavitTemplate || DEFAULT_AFFIDAVIT,
     }),
     [busy, setBusy] = useState(false),
@@ -36,7 +38,12 @@ export function Settings({ user, shop }) {
     [password, setPassword] = useState({ oldPassword: '', newPassword: '' }),
     [scannerToken, setScannerToken] = useState(readScannerToken);
   useEffect(
-    () => setForm({ ...shop, affidavitTemplate: shop.affidavitTemplate || DEFAULT_AFFIDAVIT }),
+    () => setForm({
+      ...shop,
+      entryBlockStartTime: shop.entryBlockStartTime || '',
+      entryBlockEndTime: shop.entryBlockEndTime || '',
+      affidavitTemplate: shop.affidavitTemplate || DEFAULT_AFFIDAVIT,
+    }),
     [shop],
   );
   const users = useQuery({
@@ -63,28 +70,45 @@ export function Settings({ user, shop }) {
     }
   }
   async function save() {
-    await run(async () => {
-      await patch('/settings', {
-        shopName: form.shopName,
-        address: form.address || '',
-        phone: form.phone || '',
-        receiptSize: form.receiptSize,
-        scannerUrl: form.scannerUrl || '',
-        affidavitTemplate: form.affidavitTemplate,
-      });
-      if (tab === 'shop') {
-        try {
-          if (scannerToken.trim()) {
-            window.localStorage.setItem(SCANNER_TOKEN_KEY, scannerToken.trim());
-          } else {
-            window.localStorage.removeItem(SCANNER_TOKEN_KEY);
-          }
-        } catch {
-          throw new Error('Could not save the scanner token in this browser. Check browser storage permissions.');
-        }
+    if (tab !== 'rate') {
+      const start = form.entryBlockStartTime || '';
+      const end = form.entryBlockEndTime || '';
+      if (Boolean(start) !== Boolean(end)) {
+        setError('Choose both pause start and reopen times, or leave both empty.');
+        setMessage('');
+        return;
       }
-      if (Number(form.ratePaisa) !== shop.ratePaisa)
+      if (start && start === end) {
+        setError('Pause start and reopen times must be different.');
+        setMessage('');
+        return;
+      }
+    }
+    await run(async () => {
+      if (tab === 'rate') {
         await patch('/settings/rate', { ratePaisa: Number(form.ratePaisa) });
+      } else {
+        await patch('/settings', {
+          shopName: form.shopName,
+          address: form.address || '',
+          phone: form.phone || '',
+          receiptSize: form.receiptSize,
+          entryBlockStartTime: form.entryBlockStartTime || null,
+          entryBlockEndTime: form.entryBlockEndTime || null,
+          scannerUrl: form.scannerUrl || '',
+          affidavitTemplate: form.affidavitTemplate,
+        });
+        if (tab === 'shop') {
+          try {
+            if (scannerToken.trim()) window.localStorage.setItem(SCANNER_TOKEN_KEY, scannerToken.trim());
+            else window.localStorage.removeItem(SCANNER_TOKEN_KEY);
+          } catch {
+            throw new Error('Could not save the scanner token in this browser. Check browser storage permissions.');
+          }
+        }
+        if (Number(form.ratePaisa) !== shop.ratePaisa)
+          await patch('/settings/rate', { ratePaisa: Number(form.ratePaisa) });
+      }
       await client.invalidateQueries({ queryKey: ['settings'] });
     }, 'Settings saved');
   }
@@ -106,7 +130,10 @@ export function Settings({ user, shop }) {
         ['activity', 'Activity', FileText],
       ]
     : user.role === 'cashier'
-      ? [['activity', 'My activity', FileText]]
+      ? [
+          ['rate', 'Gold rate', Store],
+          ['activity', 'My activity', FileText],
+        ]
       : [];
   return (
     <div className="settings-page">
@@ -131,6 +158,17 @@ export function Settings({ user, shop }) {
         <div className="success-notice" role="status">
           {message}
         </div>
+      )}
+      {tab === 'rate' && (
+        <form className="card settings-card" onSubmit={(e) => { e.preventDefault(); save(); }}>
+          <h2>Gold rate</h2>
+          <p className="muted">Update the current 24K gold rate per tola. This rate will be used for new entries.</p>
+          <Field label="Gold rate / tola · PKR">
+            <input type="number" min={1} max={10000000} step="0.01" value={Number(form.ratePaisa || 0) / 100}
+              onChange={(e) => setForm({ ...form, ratePaisa: Math.round(Number(e.target.value) * 100) })} />
+          </Field>
+          <button className="btn primary" disabled={busy || REVIEW_ONLY}>{busy ? <Spinner /> : <Save size={16} />}Save gold rate</button>
+        </form>
       )}
       {(tab === 'shop' || tab === 'affidavit') && (
         <form
@@ -181,6 +219,31 @@ export function Settings({ user, shop }) {
                     placeholder="Paste token shown by Scanner Bridge"
                   />
                 </Field>
+                <div className="entry-pause-setting">
+                  <div className="entry-pause-title">Daily entry pause · Pakistan time</div>
+                  <div className="entry-pause-grid">
+                    <Field label="Pause starts">
+                      <input
+                        type="time"
+                        step="60"
+                        value={form.entryBlockStartTime || ''}
+                        onChange={(e) => setForm({ ...form, entryBlockStartTime: e.target.value || '' })}
+                      />
+                    </Field>
+                    <Field label="Entries reopen">
+                      <input
+                        type="time"
+                        step="60"
+                        value={form.entryBlockEndTime || ''}
+                        onChange={(e) => setForm({ ...form, entryBlockEndTime: e.target.value || '' })}
+                      />
+                    </Field>
+                  </div>
+                  <small className="muted">
+                    New purchases will pause every day during this time and reopen automatically at the end time.
+                    You can set an overnight pause too. Leave both times empty to keep entries open all day.
+                  </small>
+                </div>
               </div>
             </>
           ) : (

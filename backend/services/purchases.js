@@ -2,6 +2,7 @@ import { Types } from 'mongoose';
 import { Purchase, Settings, Media, Counter } from '../models/index.js';
 import {
   entrySchema,
+  purchaseEditSchema,
   calculate,
   normalizeName,
   namePrefixes,
@@ -9,6 +10,7 @@ import {
   DEFAULT_AFFIDAVIT,
   can,
 } from '../validators/domain.js';
+import { isWithinDailyWindow } from '../utils/timeWindow.js';
 import { HttpError, hash } from '../middlewares/security.js';
 import { auditEvent, tryFlushAudit } from './audit.js';
 
@@ -31,20 +33,30 @@ function assertSameRequest(doc, userId, requestHash) {
   if (String(doc.createdBy) !== String(userId) || doc.requestHash !== requestHash)
     throw new HttpError(409, 'Submission key was already used with different details');
 }
-async function nextReference(date) {
-  const day = date.toLocaleDateString('en-CA', { timeZone: 'Asia/Karachi' }).replaceAll('-', '');
+async function nextReference() {
   let seq;
   try {
     seq = await Counter.findOneAndUpdate(
-      { _id: day },
+      { _id: 'purchase' },
       { $inc: { value: 1 } },
-      { upsert: true, new: true },
+      { upsert: true, new: true, setDefaultsOnInsert: true },
     );
   } catch (e) {
     if (e.code !== 11000) throw e;
-    seq = await Counter.findOneAndUpdate({ _id: day }, { $inc: { value: 1 } }, { new: true });
+    seq = await Counter.findOneAndUpdate({ _id: 'purchase' }, { $inc: { value: 1 } }, { new: true });
   }
-  return `RJ-${day}-${String(seq.value).padStart(4, '0')}`;
+  return String(seq.value);
+}
+
+function pakistanTimeKey(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Karachi',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${values.hour}:${values.minute}`;
 }
 
 export async function releaseFailedAttachments(id) {
@@ -174,6 +186,16 @@ export async function savePurchase(input, req) {
   }
   const settings = await Settings.findById('shop').lean();
   if (!settings) throw new HttpError(503, 'Finish shop setup');
+  const currentPakistanTime = pakistanTimeKey();
+  // Keep the old one-time cut-off active until an administrator saves the new range.
+  const blockStartTime = settings.entryBlockStartTime || settings.entryCloseTime || null;
+  const blockEndTime = settings.entryBlockEndTime || (settings.entryCloseTime ? '00:00' : null);
+  if (isWithinDailyWindow(currentPakistanTime, blockStartTime, blockEndTime)) {
+    throw new HttpError(
+      423,
+      `New entries are paused daily from ${blockStartTime} to ${blockEndTime} Pakistan time. They reopen at ${blockEndTime}.`,
+    );
+  }
   if (!can(req.user.role, 'rate') && d.ratePaisa !== settings.ratePaisa)
     throw new HttpError(409, 'The shop rate changed. Refresh the rate before saving.');
   const ids = [
@@ -183,10 +205,10 @@ export async function savePurchase(input, req) {
   ];
   if (new Set(ids).size !== ids.length)
     throw new HttpError(400, 'Evidence attachments must be unique');
-  const sums = calculate(d.weight, d.ratePaisa),
+  const sums = calculate(d.weight, d.ratePaisa, d.carat ?? 24),
     purchasedAt = new Date(),
     id = new Types.ObjectId();
-  const reference = await nextReference(purchasedAt);
+  const reference = await nextReference();
   const document = {
     ...d,
     ...sums,
@@ -201,6 +223,7 @@ export async function savePurchase(input, req) {
       nameNormalized: normalizeName(d.customer.name),
       namePrefixes: namePrefixes(d.customer.name),
     },
+    remarks: d.remarks,
     evidenceStatus: d.signatureId || d.thumbId ? 'complete' : 'incomplete',
     declarationText: renderAffidavit(settings.affidavitTemplate || DEFAULT_AFFIDAVIT, {
       name: d.customer.name || 'the seller',
@@ -210,12 +233,13 @@ export async function savePurchase(input, req) {
       tola: sums.tola.toFixed(4),
       date: purchasedAt.toLocaleString('en-GB', { timeZone: 'Asia/Karachi' }),
       shop: settings.shopName,
-      rate: `Rs ${(d.ratePaisa / 100).toLocaleString('en-PK')}`,
+      rate: `Rs ${(sums.caratRatePaisa / 100).toLocaleString('en-PK')}`,
       amount: `Rs ${(sums.totalPaisa / 100).toLocaleString('en-PK')}`,
     }).replace(/\s*\(\s*[\d.]+\s+tola\s*\)/gi, ''),
     shopSnapshot: { name: settings.shopName, address: settings.address, phone: settings.phone },
     createdBy: req.user._id,
     createdByName: req.user.name,
+    createdByRole: req.user.role,
     auditEvents: [auditEvent(req, 'record.created', reference, id, `purchase:${id}:created`)],
   };
   let created = true;
@@ -229,6 +253,169 @@ export async function savePurchase(input, req) {
     created = false;
   }
   return { record: publicPurchase(await finishPurchase(draft._id)), created };
+}
+
+export async function updatePurchase(id, input, req) {
+  const d = purchaseEditSchema.parse(input);
+  const existing = await Purchase.findOne({ _id: id, ...visiblePurchase, voided: false });
+  if (!existing) throw new HttpError(404, 'Purchase not found or cannot be edited');
+
+  const settings = await Settings.findById('shop').lean();
+  if (!settings) throw new HttpError(503, 'Shop settings are unavailable');
+  if (!can(req.user.role, 'rate') && d.ratePaisa !== existing.ratePaisa)
+    throw new HttpError(403, 'Your role cannot change the purchase rate');
+
+  const nextPhotoIds = (d.photoIds ?? (existing.photoIds || []).map(String)).map(String);
+  const nextSignatureId =
+    d.signatureId !== undefined
+      ? d.signatureId
+      : existing.signatureId
+        ? String(existing.signatureId)
+        : null;
+  const nextThumbId =
+    d.thumbId !== undefined
+      ? d.thumbId
+      : existing.thumbId
+        ? String(existing.thumbId)
+        : null;
+  const nextThumbSource = nextThumbId
+    ? d.thumbSource !== undefined
+      ? d.thumbSource
+      : existing.thumbSource || null
+    : null;
+
+  if (nextThumbId && !nextThumbSource)
+    throw new HttpError(400, 'Select the thumb image source');
+  const nextEvidenceIds = [
+    ...nextPhotoIds,
+    ...(nextSignatureId ? [String(nextSignatureId)] : []),
+    ...(nextThumbId ? [String(nextThumbId)] : []),
+  ];
+  if (new Set(nextEvidenceIds).size !== nextEvidenceIds.length)
+    throw new HttpError(400, 'The same image cannot be attached more than once');
+
+  const oldEvidenceIds = [
+    ...(existing.photoIds || []).map(String),
+    ...(existing.signatureId ? [String(existing.signatureId)] : []),
+    ...(existing.thumbId ? [String(existing.thumbId)] : []),
+  ];
+  const oldSet = new Set(oldEvidenceIds);
+  const nextSet = new Set(nextEvidenceIds);
+  const newMedia = [
+    ...nextPhotoIds.filter((mediaId) => !oldSet.has(mediaId)).map((mediaId) => ({ id: mediaId, kind: 'photo' })),
+    ...(nextSignatureId && !oldSet.has(String(nextSignatureId))
+      ? [{ id: String(nextSignatureId), kind: 'signature' }]
+      : []),
+    ...(nextThumbId && !oldSet.has(String(nextThumbId))
+      ? [{ id: String(nextThumbId), kind: 'thumb', source: nextThumbSource }]
+      : []),
+  ];
+  const claimedIds = [];
+  let purchaseUpdated = false;
+
+  try {
+    for (const item of newMedia) {
+      const claimed = await Media.findOneAndUpdate(
+        {
+          _id: item.id,
+          createdBy: req.user._id,
+          kind: item.kind,
+          ...(item.source ? { source: item.source } : {}),
+          recordId: { $exists: false },
+          expiresAt: { $gt: new Date() },
+        },
+        { $set: { recordId: existing._id }, $unset: { expiresAt: 1 } },
+        { new: true },
+      );
+      if (!claimed)
+        throw new HttpError(
+          400,
+          'One of the new images is unavailable or already attached. Upload it again and retry.',
+        );
+      claimedIds.push(String(claimed._id));
+    }
+
+    const sums = calculate(d.weight, d.ratePaisa, d.carat ?? 24);
+    const customer = {
+      ...d.customer,
+      nameNormalized: normalizeName(d.customer.name),
+      namePrefixes: namePrefixes(d.customer.name),
+    };
+    const declarationText = renderAffidavit(settings.affidavitTemplate || DEFAULT_AFFIDAVIT, {
+      name: d.customer.name || 'the seller',
+      cnic: d.customer.cnic
+        ? d.customer.cnic.replace(/^(\d{5})(\d{7})(\d)$/, '$1-$2-$3')
+        : 'not provided',
+      phone: d.customer.phone,
+      weight: `${sums.grams.toFixed(3)} g`,
+      tola: sums.tola.toFixed(4),
+      date: existing.purchasedAt.toLocaleString('en-GB', { timeZone: 'Asia/Karachi' }),
+      shop: settings.shopName,
+      rate: `Rs ${(sums.caratRatePaisa / 100).toLocaleString('en-PK')}`,
+      amount: `Rs ${(sums.totalPaisa / 100).toLocaleString('en-PK')}`,
+    }).replace(/\s*\(\s*[\d.]+\s+tola\s*\)/gi, '');
+
+    const event = auditEvent(
+      req,
+      'record.updated',
+      `Updated ${existing.reference}`,
+      existing._id,
+      `purchase:${existing._id}:updated:${req.requestId}`,
+    );
+    const updated = await Purchase.findOneAndUpdate(
+      { _id: existing._id, ...visiblePurchase, voided: false },
+      {
+        $set: {
+          weight: d.weight,
+          ...sums,
+          ratePaisa: d.ratePaisa,
+          items: d.items,
+          carat: d.carat,
+          customer,
+          remarks: d.remarks,
+          declarationText,
+          photoIds: nextPhotoIds,
+          signatureId: nextSignatureId,
+          thumbId: nextThumbId,
+          thumbSource: nextThumbSource,
+          evidenceIds: nextEvidenceIds,
+          evidenceStatus: nextSignatureId || nextThumbId ? 'complete' : 'incomplete',
+          auditPending: true,
+        },
+        $push: { auditEvents: event },
+      },
+      { new: true, runValidators: true },
+    );
+    if (!updated)
+      throw new HttpError(409, 'Purchase changed while you were editing it. Reload and try again.');
+    purchaseUpdated = true;
+
+    const removedIds = oldEvidenceIds.filter((mediaId) => !nextSet.has(mediaId));
+    if (removedIds.length) {
+      await Media.updateMany(
+        { _id: { $in: removedIds }, recordId: existing._id },
+        {
+          $unset: { recordId: 1 },
+          $set: { expiresAt: new Date(Date.now() + 86400000) },
+        },
+      ).catch((releaseError) => {
+        console.error('Removed purchase evidence will be released by a later cleanup.', releaseError);
+      });
+    }
+    await tryFlushAudit(Purchase, existing._id);
+    return publicPurchase(updated);
+  } catch (error) {
+    if (!purchaseUpdated && claimedIds.length) {
+      await Media.updateMany(
+        { _id: { $in: claimedIds }, recordId: existing._id },
+        {
+          $unset: { recordId: 1 },
+          $set: { expiresAt: new Date(Date.now() + 86400000) },
+        },
+      ).catch(() => {});
+    }
+    throw error;
+  }
 }
 
 export async function voidPurchase(id, reason, req) {

@@ -29,7 +29,8 @@ export function NewEntry({ user, shop, connected, onOpen, onDirtyChange }) {
   const client = useQueryClient(),
     [weight, setWeight] = useState(initialWeight),
     [rate, setRate] = useState(String(shop.ratePaisa / 100)),
-    [customer, setCustomer] = useState({ cnic: '', name: '', phone: '' }),
+    [customer, setCustomer] = useState({ cnic: '', name: '', phone: '', city: '' }),
+    [remarks, setRemarks] = useState(''),
     [item, setItem] = useState(''),
     [carat, setCarat] = useState(''),
     [signature, setSignature] = useState(''),
@@ -55,9 +56,31 @@ export function NewEntry({ user, shop, connected, onOpen, onDirtyChange }) {
     key = useRef(crypto.randomUUID()),
     cache = useRef(new Map()),
     resources = useRef(new Set());
+  const [pakistanTime, setPakistanTime] = useState(() =>
+    new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Karachi',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).format(new Date()),
+  );
   useEffect(() => {
     setRate(String(shop.ratePaisa / 100));
   }, [shop.ratePaisa]);
+  useEffect(() => {
+    const updatePakistanTime = () =>
+      setPakistanTime(
+        new Intl.DateTimeFormat('en-GB', {
+          timeZone: 'Asia/Karachi',
+          hour: '2-digit',
+          minute: '2-digit',
+          hourCycle: 'h23',
+        }).format(new Date()),
+      );
+    updatePakistanTime();
+    const timer = window.setInterval(updatePakistanTime, 15000);
+    return () => window.clearInterval(timer);
+  }, []);
   useEffect(
     () => () => {
       resources.current.forEach(URL.revokeObjectURL);
@@ -71,14 +94,22 @@ export function NewEntry({ user, shop, connected, onOpen, onDirtyChange }) {
     ratti: Number(weight.ratti) || 0,
     grams: Number(weight.grams) || 0,
   };
-  const sums = calculate(numeric, Math.round((Number(rate) || 0) * 100));
+  const sums = calculate(numeric, Math.round((Number(rate) || 0) * 100), carat === '' ? 24 : Number(carat));
+  const blockStart = shop.entryBlockStartTime || '';
+  const blockEnd = shop.entryBlockEndTime || '';
+  const entryClosed = Boolean(
+    blockStart && blockEnd &&
+      (blockStart < blockEnd
+        ? pakistanTime >= blockStart && pakistanTime < blockEnd
+        : pakistanTime >= blockStart || pakistanTime < blockEnd),
+  );
   const hasWeight = [weight.tola, weight.masha, weight.ratti, weight.grams].some(
     (value) => value !== '' && Number(value) > 0,
   );
   const isDirty =
     hasWeight ||
     Object.values(customer).some((value) => String(value).trim()) ||
-    Boolean(signature || thumb || photos.length || item || carat) ||
+    Boolean(remarks.trim() || signature || thumb || photos.length || item || carat) ||
     rate !== String(shop.ratePaisa / 100);
 
   useEffect(() => {
@@ -145,6 +176,7 @@ export function NewEntry({ user, shop, connected, onOpen, onDirtyChange }) {
       items: item ? [item] : [],
       carat: carat === '' ? null : Number(carat),
       customer: { ...customer, cnic: cnicDigits(customer.cnic) },
+      remarks,
       photoIds: [],
       signatureId: signature ? '0'.repeat(24) : null,
       thumbId: thumb ? '1'.repeat(24) : null,
@@ -181,7 +213,8 @@ export function NewEntry({ user, shop, connected, onOpen, onDirtyChange }) {
       setSaved(result);
       onDirtyChange?.(false);
       setWeight(initialWeight());
-      setCustomer({ cnic: '', name: '', phone: '' });
+      setCustomer({ cnic: '', name: '', phone: '', city: '' });
+      setRemarks('');
       setItem('');
       setCarat('');
       setRate(String(shop.ratePaisa / 100));
@@ -399,7 +432,19 @@ export function NewEntry({ user, shop, connected, onOpen, onDirtyChange }) {
                 onChange={(e) => setCustomer({ ...customer, phone: e.target.value })}
               />
             </Field>
+            <Field label="City (optional)">
+              <input
+                autoComplete="off"
+                maxLength={80}
+                placeholder="City"
+                value={customer.city}
+                onChange={(e) => setCustomer({ ...customer, city: e.target.value })}
+              />
+            </Field>
           </div>
+          <Field label="Remarks (optional)">
+            <textarea rows={2} maxLength={1000} value={remarks} onChange={(e) => setRemarks(e.target.value)} placeholder="Any additional purchase notes" />
+          </Field>
           <div className="capture-grid">
             <section className="proof-panel">
               <div className="proof-heading">
@@ -548,6 +593,11 @@ export function NewEntry({ user, shop, connected, onOpen, onDirtyChange }) {
             }}
           />
         </fieldset>
+        {entryClosed && (
+          <Notice error>
+            New entries are paused right now. They reopen at {blockEnd} Pakistan time.
+          </Notice>
+        )}
         {error && <Notice error>{error}</Notice>}
         <div className="entry-save-row">
           {saved ? (
@@ -567,8 +617,8 @@ export function NewEntry({ user, shop, connected, onOpen, onDirtyChange }) {
               </div>
               <button
                 className="btn primary save-btn"
-                disabled={busy || !connected}
-                title={!connected ? 'Connect the backend to save' : undefined}
+                disabled={busy || !connected || entryClosed}
+                title={!connected ? 'Connect the backend to save' : entryClosed ? 'New entries are closed' : undefined}
               >
                 {busy ? <Spinner /> : <Save size={18} />}Save bill
               </button>

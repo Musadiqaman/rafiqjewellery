@@ -4,6 +4,7 @@ import {
   calculate,
   GRAMS_PER_TOLA,
   entrySchema,
+  purchaseEditSchema,
   weightFromGrams,
   can,
   namePrefixes,
@@ -97,7 +98,8 @@ test('minimum purchase payload needs a valid gold quantity and system rate only'
   const parsed = entrySchema.safeParse(minimal);
   assert.ok(parsed.success);
   assert.deepEqual(parsed.data.items, []);
-  assert.deepEqual(parsed.data.customer, { name: '', cnic: '', phone: '' });
+  assert.deepEqual(parsed.data.customer, { name: '', cnic: '', phone: '', city: '' });
+  assert.equal(parsed.data.remarks, '');
   assert.deepEqual(parsed.data.photoIds, []);
   assert.equal(parsed.data.signatureId, null);
   assert.equal(parsed.data.thumbId, null);
@@ -107,6 +109,22 @@ test('carat is optional but constrained to a valid 1K to 24K value', () => {
   assert.ok(entrySchema.safeParse({ ...fixture(), carat: 22 }).success);
   assert.equal(entrySchema.safeParse({ ...fixture(), carat: 25 }).success, false);
   assert.equal(entrySchema.safeParse({ ...fixture(), carat: '22' }).success, false);
+});
+test('22K gold is priced at 22/24 of the 24K rate', () => {
+  const oneTola = { mode: 'traditional', tola: 1, masha: 0, ratti: 0, grams: 0 };
+  const result = calculate(oneTola, 26000000, 22);
+  assert.equal(result.caratRatePaisa, 23833333);
+  assert.equal(result.totalPaisa, 23833333);
+  assert.equal(calculate(oneTola, 26000000, null).totalPaisa, 26000000);
+});
+test('optional city and remarks are accepted and preserved', () => {
+  const result = entrySchema.parse({
+    ...fixture(),
+    customer: { ...fixture().customer, city: 'Karachi' },
+    remarks: 'Seller verified',
+  });
+  assert.equal(result.customer.city, 'Karachi');
+  assert.equal(result.remarks, 'Seller verified');
 });
 test('removed fields and client-controlled timestamps/totals are rejected', () => {
   for (const field of [
@@ -151,7 +169,7 @@ test('only admin and cashier permissions are active', () => {
   assert.equal(can('cashier', 'receipt'), true);
   assert.equal(can('cashier', 'activity'), true);
   assert.equal(can('cashier', 'export'), false);
-  assert.equal(can('cashier', 'rate'), false);
+  assert.equal(can('cashier', 'rate'), true);
   assert.equal(can('cashier', 'password'), false);
   assert.equal(can('admin', 'settings'), true);
   assert.equal(can('admin', 'password'), true);
@@ -183,9 +201,36 @@ const settings = {
   address: '',
   phone: '',
   receiptSize: 'a4',
+  entryBlockStartTime: null,
+  entryBlockEndTime: null,
   scannerUrl: '',
   affidavitTemplate: DEFAULT_AFFIDAVIT,
 };
+test('daily entry pause requires a valid start and reopen time', () => {
+  assert.ok(settingsSchema.safeParse({ ...settings, entryBlockStartTime: '14:00', entryBlockEndTime: '15:00' }).success);
+  assert.ok(settingsSchema.safeParse({ ...settings, entryBlockStartTime: null, entryBlockEndTime: null }).success);
+  assert.ok(settingsSchema.safeParse({ ...settings, entryBlockStartTime: '22:00', entryBlockEndTime: '06:00' }).success);
+  assert.equal(settingsSchema.safeParse({ ...settings, entryBlockStartTime: '14:00', entryBlockEndTime: null }).success, false);
+  assert.equal(settingsSchema.safeParse({ ...settings, entryBlockStartTime: '14:00', entryBlockEndTime: '14:00' }).success, false);
+  for (const value of ['24:00', '12:60', '8:30', 'tomorrow'])
+    assert.equal(settingsSchema.safeParse({ ...settings, entryBlockStartTime: value, entryBlockEndTime: '15:00' }).success, false);
+});
+test('purchase editing can add or remove thumb and photo evidence', () => {
+  const edit = {
+    weight: fixture().weight,
+    ratePaisa: fixture().ratePaisa,
+    items: ['Ring'],
+    carat: 22,
+    customer: { name: 'Seller', cnic: '', phone: '', city: '' },
+    remarks: '',
+    photoIds: ['123456789012345678901234'],
+    signatureId: null,
+    thumbId: '123456789012345678901235',
+    thumbSource: 'upload',
+  };
+  assert.ok(purchaseEditSchema.safeParse(edit).success);
+  assert.equal(purchaseEditSchema.safeParse({ ...edit, thumbSource: null }).success, false);
+});
 test('scanner bridge accepts local HTTPS only', () => {
   for (const url of [
     'http://localhost:8443',
@@ -221,6 +266,9 @@ test('search rejects raw operators, arrays, impossible dates, excessive limits',
 test('phone and weight are accepted search fields', () => {
   assert.ok(listSchema.safeParse({ field: 'phone' }).success);
   assert.ok(listSchema.safeParse({ field: 'weight' }).success);
+  assert.ok(listSchema.safeParse({ field: 'city' }).success);
+  assert.ok(listSchema.safeParse({ minGrams: 7, maxGrams: 10 }).success);
+  assert.equal(listSchema.safeParse({ minGrams: 10, maxGrams: 7 }).success, false);
 });
 test('CNIC formatting keeps digits', () =>
   assert.equal(formatCnic('0000000000001'), '00000-0000000-1'));

@@ -13,6 +13,8 @@ const defaults = {
   shopName: 'Rafiq Jewellery',
   ratePaisa: 26000000,
   receiptSize: 'a4',
+  entryBlockStartTime: null,
+  entryBlockEndTime: null,
   scannerUrl: '',
   phone: '',
   address: '',
@@ -168,6 +170,7 @@ export default function App() {
               initialReceipt={record.receipt}
               receiptSize={shop.receiptSize}
               deleteAllowed={can(user.role, 'delete')}
+              editAllowed={can(user.role, 'edit')}
               receiptOnly={user.role === 'cashier'}
               onBack={() => go(can(user.role, 'read') ? 'home' : 'entry')}
             />

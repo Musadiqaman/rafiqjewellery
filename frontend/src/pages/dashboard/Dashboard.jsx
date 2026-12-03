@@ -2,8 +2,10 @@ import { useState, useEffect, useRef } from 'react';
 import { useInfiniteQuery } from '@tanstack/react-query';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { Search, Download, Eye, EyeOff } from 'lucide-react';
-import { can, formatCnic, GRAMS_PER_TOLA } from '../../lib/domain.js';
-import { api, apiBlob, money, dateLabel, dateKey, download, REVIEW_ONLY } from '../../lib/api';
+import { can, formatCnic } from '../../lib/domain.js';
+import { api, money, dateLabel, dateKey, download, REVIEW_ONLY } from '../../lib/api';
+import { createRecordsPdf } from '../../lib/recordsPdf.js';
+import { filterRecordsForExport } from '../../lib/recordsFilters.js';
 import { Empty, Notice, Spinner, Modal, Field, DatePicker } from '../../components/ui';
 
 const STATS_VISIBILITY_KEY = 'rafiq-jewellery-stats-visibility';
@@ -28,6 +30,8 @@ export function Dashboard({ user, onOpen }) {
     [to, setTo] = useState(dateKey()),
     [search, setSearch] = useState(''),
     [query, setQuery] = useState(''),
+    [minGrams, setMinGrams] = useState(''),
+    [maxGrams, setMaxGrams] = useState(''),
     [customOpen, setCustomOpen] = useState(false),
     [draftFrom, setDraftFrom] = useState(dateKey()),
     [draftTo, setDraftTo] = useState(dateKey()),
@@ -56,8 +60,12 @@ export function Dashboard({ user, onOpen }) {
     if (from) params.set('from', from);
     if (to) params.set('to', to);
   }
+  if (minGrams !== '') params.set('minGrams', minGrams);
+  if (maxGrams !== '') params.set('maxGrams', maxGrams);
   const key = params.toString(),
-    valid = period !== 'custom' || (!!from && !!to && from <= to),
+    valid =
+      (period !== 'custom' || (!!from && !!to && from <= to)) &&
+      (minGrams === '' || maxGrams === '' || Number(minGrams) <= Number(maxGrams)),
     enabled = !REVIEW_ONLY && valid;
   const records = useInfiniteQuery({
     queryKey: ['records', key],
@@ -73,7 +81,7 @@ export function Dashboard({ user, onOpen }) {
     virtual = useVirtualizer({
       count: rows.length,
       getScrollElement: () => parent.current,
-      estimateSize: () => 66,
+      estimateSize: () => (window.innerWidth <= 800 ? 118 : 66),
       overscan: 8,
     });
   useEffect(() => {
@@ -123,7 +131,7 @@ export function Dashboard({ user, onOpen }) {
           <Search size={17} />
           <input
             aria-label="Search purchases"
-            placeholder="Search name, CNIC, phone, receipt or weight (e.g. 11.664g or 1 tola)"
+            placeholder="Search name, CNIC, phone, city, receipt or weight (e.g. 11.664g or 1)"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
@@ -134,7 +142,14 @@ export function Dashboard({ user, onOpen }) {
           )}
         </div>
       </div>
-      {!valid && <Notice error>Select a valid date range.</Notice>}
+      <div className="weight-range-filter">
+        <span>Weight range (grams)</span>
+        <input aria-label="Minimum weight in grams" type="number" min="0" step="0.001" placeholder="Min g" value={minGrams} onChange={(e) => setMinGrams(e.target.value)} />
+        <span>to</span>
+        <input aria-label="Maximum weight in grams" type="number" min="0" step="0.001" placeholder="Max g" value={maxGrams} onChange={(e) => setMaxGrams(e.target.value)} />
+        {(minGrams || maxGrams) && <button type="button" className="text-btn" onClick={() => { setMinGrams(''); setMaxGrams(''); }}>Clear</button>}
+      </div>
+      {!valid && <Notice error>Check the date and weight range. Minimum weight must not exceed maximum weight.</Notice>}
       <section className="stats-grid" aria-label="Purchase statistics">
         <div className="stat stat-dark">
           <div className="stat-heading">
@@ -184,11 +199,7 @@ export function Dashboard({ user, onOpen }) {
             {visibleStats.goldPurchased && <em> g</em>}
           </strong>
           <small>
-            {visibleStats.goldPurchased && d
-              ? Number(d.tola || 0).toFixed(4) + ' tola'
-              : visibleStats.goldPurchased
-                ? 'Weight'
-                : 'Hidden'}
+            {visibleStats.goldPurchased && d ? 'Total weight in grams' : visibleStats.goldPurchased ? 'Weight' : 'Hidden'}
           </small>
         </div>
         <div className="stat">
@@ -222,7 +233,37 @@ export function Dashboard({ user, onOpen }) {
                   setExporting(true);
                   setExportError('');
                   try {
-                    download(await apiBlob('/records/export.csv?' + key), 'gold-purchases.csv');
+                    // Build the export query from the visible controls at click time.
+                    // This keeps Today/Custom exports independent from a stale query key.
+                    const today = dateKey();
+                    const exportParams = new URLSearchParams();
+                    if (period === 'today') {
+                      exportParams.set('from', today);
+                      exportParams.set('to', today);
+                    } else if (period === 'custom') {
+                      if (from) exportParams.set('from', from);
+                      if (to) exportParams.set('to', to);
+                    }
+                    if (query) exportParams.set('q', query);
+                    if (minGrams !== '') exportParams.set('minGrams', minGrams);
+                    if (maxGrams !== '') exportParams.set('maxGrams', maxGrams);
+
+                    const result = await api('/records/export.json?' + exportParams.toString());
+                    const exportRows = filterRecordsForExport(result.items || [], {
+                      period,
+                      today,
+                      from,
+                      to,
+                      minGrams,
+                      maxGrams,
+                    });
+                    const filterText = [
+                      period === 'today' ? `Today · ${today}` : period === 'custom' ? `Dates · ${from} to ${to}` : 'All dates',
+                      minGrams !== '' || maxGrams !== '' ? `Weight · ${minGrams || '0'} to ${maxGrams || 'any'} g` : '',
+                      query ? `Search · ${query}` : '',
+                    ].filter(Boolean).join('  |  ');
+                    const pdf = await createRecordsPdf(exportRows, filterText);
+                    download(pdf, `gold-purchases-${period === 'today' ? today : dateKey()}.pdf`);
                   } catch (error) {
                     setExportError(error.message);
                   } finally {
@@ -231,7 +272,7 @@ export function Dashboard({ user, onOpen }) {
                 }}
               >
                 {exporting ? <Spinner /> : <Download size={15} />}
-                <span>{exporting ? 'Exporting' : 'Export'}</span>
+                <span>{exporting ? 'Preparing PDF' : 'Export PDF'}</span>
               </button>
             )}
           </div>
@@ -243,6 +284,7 @@ export function Dashboard({ user, onOpen }) {
           <span>Receipt</span>
           <span>Date & time</span>
           <span>Weight</span>
+          <span>Entered by</span>
           <span>Amount</span>
         </div>
         <div className="ledger-scroll" ref={parent}>
@@ -251,7 +293,6 @@ export function Dashboard({ user, onOpen }) {
               {virtual.getVirtualItems().map((v) => {
                 const r = rows[v.index];
                 const grams = Number(r.grams) || 0;
-                const tola = Number.isFinite(Number(r.tola)) ? Number(r.tola) : grams / GRAMS_PER_TOLA;
                 return (
                   <button
                     className="ledger-row"
@@ -277,8 +318,10 @@ export function Dashboard({ user, onOpen }) {
                     </span>
                     <span className="row-reference">{r.reference}</span>
                     <span className="row-date">{dateLabel(r.purchasedAt, true)}</span>
-                    <span className="row-weight">
-                      {tola.toFixed(4)} tola <small>· {grams.toFixed(3)} g</small>
+                    <span className="row-weight">{grams.toFixed(3)} g</span>
+                    <span className="row-created-by">
+                      <span className="created-by-name">{r.createdByName || '—'}</span>
+                      {r.createdByRole && <small className="created-by-role">{r.createdByRole}</small>}
                     </span>
                     <strong className="row-amount">{money(r.totalPaisa, 2)}</strong>
                   </button>
@@ -302,7 +345,7 @@ export function Dashboard({ user, onOpen }) {
                 REVIEW_ONLY
                   ? 'Run the backend to load your records.'
                   : query
-                    ? 'Try another name, CNIC, phone or receipt.'
+                    ? 'Try another name, CNIC, phone, city, receipt or weight.'
                     : ''
               }
             />

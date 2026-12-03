@@ -6,8 +6,10 @@ import {
   getMediaId,
   getRecords,
   getRecordsExportCsv,
+  getRecordsExportJson,
   getRecordsId,
   postRecords,
+  patchRecordsId,
   postRecordsIdVoid,
   postRecordsIdDelete,
   getDashboard,
@@ -28,8 +30,10 @@ records.post(
 records.get('/media/:id', allow('receipt'), getMediaId);
 records.get('/records', allow('read'), getRecords);
 records.get('/records/export.csv', allow('export'), getRecordsExportCsv);
+records.get('/records/export.json', allow('export'), getRecordsExportJson);
 records.get('/records/:id', allow('receipt'), getRecordsId);
 records.post('/records', allow('create'), rateLimit('record-create', 60, 60000), postRecords);
+records.patch('/records/:id', allow('edit'), patchRecordsId);
 records.post('/records/:id/void', allow('void'), postRecordsIdVoid);
 records.post('/records/:id/delete', allow('delete'), postRecordsIdDelete);
 records.get('/dashboard', allow('read'), getDashboard);

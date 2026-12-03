@@ -24,12 +24,11 @@ test('CNIC search is indexed equality, not an unbounded regex', () => {
     { 'customer.cnic': '0000000000001' },
   );
 });
-test('partial CNIC search matches an indexed prefix from the first two digits', () => {
+test('partial CNIC search matches an indexed prefix and exact numeric receipt number', () => {
   const q = buildQuery({ q: '42', field: 'all' });
-  assert.deepEqual(
-    q.filter.$and.find((c) => 'customer.cnic' in c),
-    { 'customer.cnic': { $regex: '^42' } },
-  );
+  const clause = q.filter.$and.find((c) => c.$or?.some((item) => item['customer.cnic']));
+  assert.deepEqual(clause.$or[0], { 'customer.cnic': { $regex: '^42' } });
+  assert.deepEqual(clause.$or[1], { reference: '42' });
 });
 test('formatted partial CNIC search normalizes separators before prefix matching', () => {
   const q = buildQuery({ q: '42101-23', field: 'all' });
@@ -66,7 +65,7 @@ test('weight search accepts decimal grams and an explicit gram suffix', () => {
   assert.ok(Math.abs(suffix.grams.$gte - 17.45) < 1e-10);
   assert.ok(Math.abs(suffix.grams.$lt - 17.55) < 1e-10);
   const tola = buildQuery({ q: '1 tola' }).filter.$and.find((c) => c.tola);
-  assert.deepEqual(tola, { tola: { $gte: 0.5, $lt: 1.5 } });
+  assert.deepEqual(tola, { tola: { $gte: 0.99995, $lt: 1.00005 } });
   assert.throws(() => buildQuery({ q: 'not-a-weight', field: 'weight' }), /weight in grams or tola/i);
 });
 
@@ -80,9 +79,22 @@ test('weight search accepts a full displayed grams-and-tola value and matches ei
   assert.ok(Math.abs(weightClause.$or[1].grams.$lt - 11.6645) < 1e-10);
 });
 
-test('weight-only search accepts whole-number grams when the weight field is selected', () => {
-  const grams = buildQuery({ q: '12', field: 'weight' }).filter.$and.find((clause) => clause.grams);
+test('bare whole numbers search tola; grams can use an explicit g suffix', () => {
+  const tola = buildQuery({ q: '1' }).filter.$and.find((clause) => clause.$or);
+  assert.deepEqual(tola.$or[0], { tola: { $gte: 0.99995, $lt: 1.00005 } });
+  assert.deepEqual(tola.$or[1], { reference: '1' });
+  const grams = buildQuery({ q: '12 g' }).filter.$and.find((clause) => clause.grams);
   assert.deepEqual(grams, { grams: { $gte: 11.5, $lt: 12.5 } });
+});
+test('four-decimal bare weight matches tola and gram range filters work', () => {
+  const tola = buildQuery({ q: '1.0000' }).filter.$and.find((clause) => clause.tola);
+  assert.deepEqual(tola, { tola: { $gte: 0.99995, $lt: 1.00005 } });
+  const range = buildQuery({ minGrams: '7', maxGrams: '10' }).filter.$and.find((clause) => clause.grams);
+  assert.deepEqual(range, { grams: { $gte: 7, $lte: 10 } });
+});
+test('general text search also matches city', () => {
+  const clause = buildQuery({ q: 'Karachi' }).filter.$and.find((item) => item.$or);
+  assert.ok(clause.$or.some((item) => item['customer.city']));
 });
 test('cursor uses date plus ID and rejects tampering, extra segments or different filters', () => {
   const row = { _id: '123456789012345678901234', purchasedAt: new Date('2026-11-12T01:00:00Z') },
@@ -126,6 +138,11 @@ test('server authorization blocks forbidden mutations', () => {
     error = e;
   });
   assert.equal(error, undefined);
+  allow('rate')({ user: { role: 'cashier' } }, {}, (e) => { error = e; });
+  assert.equal(error, undefined);
+  error = undefined;
+  allow('edit')({ user: { role: 'cashier' } }, {}, (e) => { error = e; });
+  assert.equal(error.status, 403);
   error = undefined;
   allow('delete')({ user: { role: 'manager' } }, {}, (e) => {
     error = e;

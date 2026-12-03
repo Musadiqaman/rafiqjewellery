@@ -15,22 +15,15 @@ const FRAME_INTERVAL_MS = 200;
 const MAX_CAPTURE_WIDTH = 1200;
 
 function getThumbCrop(videoWidth, videoHeight) {
-  const shortSide = Math.min(videoWidth, videoHeight);
-  let width = shortSide * 0.66;
-  let height = width * 1.4;
-
-  const maxHeight = videoHeight * 0.88;
-  const maxWidth = videoWidth * 0.88;
-
-  if (height > maxHeight) {
-    height = maxHeight;
-    width = height / 1.4;
-  }
-  if (width > maxWidth) {
-    width = maxWidth;
-    height = width * 1.4;
-  }
-
+  // The preview uses object-fit: cover in a portrait stage. Match the same
+  // visible centre area, then keep a tight crop around the thumb pad.
+  const stageRatio = 0.87;
+  const videoRatio = videoWidth / videoHeight;
+  const visibleWidth = videoRatio > stageRatio ? videoHeight * stageRatio : videoWidth;
+  const visibleHeight = videoRatio > stageRatio ? videoHeight : videoWidth / stageRatio;
+  // Tight central capture window: the thumb pad must fill the guide, not the whole face or hand.
+  const width = visibleWidth * 0.48;
+  const height = visibleHeight * 0.36;
   return {
     x: (videoWidth - width) / 2,
     y: (videoHeight - height) / 2,
@@ -81,6 +74,97 @@ function isSkinPixel(red, green, blue) {
     red >= 42;
 
   return yCbCrMatch || rgbMatch;
+}
+
+function fingerprintTextureScore(gray, skinMask, width, height) {
+  const columns = 4;
+  const rows = 4;
+  let tested = 0;
+  let passing = 0;
+
+  for (let row = 0; row < rows; row += 1) {
+    for (let column = 0; column < columns; column += 1) {
+      const left = Math.floor((column * width) / columns);
+      const right = Math.floor(((column + 1) * width) / columns);
+      const top = Math.floor((row * height) / rows);
+      const bottom = Math.floor(((row + 1) * height) / rows);
+      let skin = 0;
+      let edges = 0;
+      let jxx = 0;
+      let jyy = 0;
+      let jxy = 0;
+      let samples = 0;
+
+      for (let y = Math.max(1, top + 2); y < Math.min(height - 1, bottom - 2); y += 1) {
+        for (let x = Math.max(1, left + 2); x < Math.min(width - 1, right - 2); x += 1) {
+          const index = y * width + x;
+          if (!skinMask[index]) continue;
+          skin += 1;
+          const gx = gray[index + 1] - gray[index - 1];
+          const gy = gray[index + width] - gray[index - width];
+          const magnitude = Math.abs(gx) + Math.abs(gy);
+          if (magnitude > 22) edges += 1;
+          jxx += gx * gx;
+          jyy += gy * gy;
+          jxy += gx * gy;
+          samples += 1;
+        }
+      }
+
+      const patchArea = Math.max(1, (right - left - 4) * (bottom - top - 4));
+      if (samples / patchArea < 0.16 || samples < 35) continue;
+      tested += 1;
+      const energy = jxx + jyy;
+      const coherence =
+        energy > 0
+          ? Math.sqrt((jxx - jyy) ** 2 + 4 * jxy ** 2) / energy
+          : 0;
+      const edgeDensity = edges / samples;
+      const averageEnergy = energy / samples;
+      if (coherence >= 0.56 && edgeDensity >= 0.13 && averageEnergy >= 220) passing += 1;
+    }
+  }
+
+  const score = tested ? passing / tested : 0;
+  return { score, tested, passing, okay: tested >= 8 && passing >= 7 && score >= 0.48 };
+}
+
+function hasFaceLikeFeatures(gray, width, height, meanBrightness) {
+  // Lightweight fallback for browsers without the FaceDetector API. A face
+  // commonly has a paired eye/brow pattern; fingerprint ridges are distributed
+  // across the thumb pad and do not form this isolated symmetric pair.
+  const darkThreshold = Math.max(28, meanBrightness - 52);
+  const fraction = (left, right, top, bottom) => {
+    const x0 = Math.max(0, Math.floor(width * left));
+    const x1 = Math.min(width, Math.ceil(width * right));
+    const y0 = Math.max(0, Math.floor(height * top));
+    const y1 = Math.min(height, Math.ceil(height * bottom));
+    let dark = 0;
+    let count = 0;
+    for (let y = y0; y < y1; y += 2) {
+      for (let x = x0; x < x1; x += 2) {
+        count += 1;
+        if (gray[y * width + x] < darkThreshold) dark += 1;
+      }
+    }
+    return dark / Math.max(1, count);
+  };
+
+  for (const [top, bottom] of [[0.24, 0.48], [0.32, 0.58], [0.40, 0.66]]) {
+    const leftEye = fraction(0.16, 0.43, top, bottom);
+    const rightEye = fraction(0.57, 0.84, top, bottom);
+    const centre = fraction(0.43, 0.57, top, bottom);
+    const ratio = Math.min(leftEye, rightEye) / Math.max(leftEye, rightEye, 0.001);
+    if (
+      leftEye >= 0.16 &&
+      rightEye >= 0.16 &&
+      ratio >= 0.48 &&
+      centre <= Math.min(leftEye, rightEye) * 0.88
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function analyseFingerprint(canvas, previousFrame) {
@@ -147,6 +231,9 @@ function analyseFingerprint(canvas, previousFrame) {
     brightnessSquaredSum / Math.max(1, skinPixels) - meanBrightness * meanBrightness,
   );
   const contrast = Math.sqrt(brightnessVariance);
+  const faceLike = skinPixels > totalPixels * 0.12
+    ? hasFaceLikeFeatures(gray, width, height, meanBrightness)
+    : false;
 
   let laplacianSum = 0;
   let laplacianSquaredSum = 0;
@@ -194,21 +281,24 @@ function analyseFingerprint(canvas, previousFrame) {
     motion = compared ? difference / compared : Infinity;
   }
 
-  const fingerPresent = skinCoverage >= 0.12 && skinCoverage <= 0.97 && centreCoverage >= 0.14;
+  const fingerPresent = skinCoverage >= 0.12 && skinCoverage <= 0.92 && centreCoverage >= 0.20;
   const lightingOkay = meanBrightness >= 38 && meanBrightness <= 235;
   const contrastOkay = contrast >= 7.5;
-  const ridgeDetailOkay = sharpness >= 9 && edgeDensity >= 0.018;
+  const ridgeTexture = fingerprintTextureScore(gray, skinMask, width, height);
+  const ridgeDetailOkay = sharpness >= 10 && edgeDensity >= 0.04 && ridgeTexture.okay;
   const steady = motion <= 8.5;
   const qualityOkay =
-    fingerPresent && lightingOkay && contrastOkay && ridgeDetailOkay && steady;
+    fingerPresent && !faceLike && lightingOkay && contrastOkay && ridgeDetailOkay && steady;
 
-  let message = 'Place the pad of your thumb inside the oval.';
-  if (fingerPresent && !lightingOkay) {
+  let message = 'Place only the thumb pad inside the oval. Keep your face away.';
+  if (faceLike) {
+    message = 'Face-like image detected, not a fingerprint. Move your face away and place only the thumb pad close to the lens.';
+  } else if (fingerPresent && !lightingOkay) {
     message = meanBrightness < 38
       ? 'Too dark. Turn on the light or use the camera light.'
       : 'Too bright. Move away from direct light.';
   } else if (fingerPresent && !ridgeDetailOkay) {
-    message = 'Finger detected. Move it slightly closer or farther until the lines become sharp.';
+    message = 'No clear fingerprint ridges detected. Keep only the thumb pad inside the oval and move it closer to the camera.';
   } else if (fingerPresent && !contrastOkay) {
     message = 'Fingerprint lines are faint. Use even light and adjust your thumb.';
   } else if (fingerPresent && !steady) {
@@ -220,6 +310,7 @@ function analyseFingerprint(canvas, previousFrame) {
   return {
     gray,
     fingerPresent,
+    faceLike,
     lightingOkay,
     contrastOkay,
     ridgeDetailOkay,
@@ -227,43 +318,100 @@ function analyseFingerprint(canvas, previousFrame) {
     qualityOkay,
     sharpness,
     edgeDensity,
+    ridgeTextureScore: ridgeTexture.score,
     skinCoverage,
     message,
   };
 }
 
-function findThumbBounds(imageData) {
+function findLargestSkinRegion(imageData) {
   const { width, height, data } = imageData;
-  let left = width;
-  let right = -1;
-  let top = height;
-  let bottom = -1;
-  let skinCount = 0;
+  const total = width * height;
+  const skin = new Uint8Array(total);
+  const visited = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  const largest = new Uint8Array(total);
+  let skinPixels = 0;
 
-  for (let y = 0; y < height; y += 1) {
-    for (let x = 0; x < width; x += 1) {
-      const index = (y * width + x) * 4;
-      if (!isSkinPixel(data[index], data[index + 1], data[index + 2])) continue;
-      skinCount += 1;
+  for (let pixel = 0, index = 0; pixel < total; pixel += 1, index += 4) {
+    if (isSkinPixel(data[index], data[index + 1], data[index + 2])) {
+      skin[pixel] = 1;
+      skinPixels += 1;
+    }
+  }
+
+  let largestCount = 0;
+  let bounds = { left: width, right: -1, top: height, bottom: -1 };
+  for (let seed = 0; seed < total; seed += 1) {
+    if (!skin[seed] || visited[seed]) continue;
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = seed;
+    visited[seed] = 1;
+    let left = width;
+    let right = -1;
+    let top = height;
+    let bottom = -1;
+
+    while (head < tail) {
+      const pixel = queue[head++];
+      const x = pixel % width;
+      const y = Math.floor(pixel / width);
       if (x < left) left = x;
       if (x > right) right = x;
       if (y < top) top = y;
       if (y > bottom) bottom = y;
+
+      for (let dy = -1; dy <= 1; dy += 1) {
+        for (let dx = -1; dx <= 1; dx += 1) {
+          if (!dx && !dy) continue;
+          const nx = x + dx;
+          const ny = y + dy;
+          if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+          const next = ny * width + nx;
+          if (skin[next] && !visited[next]) {
+            visited[next] = 1;
+            queue[tail++] = next;
+          }
+        }
+      }
+    }
+
+    if (tail > largestCount) {
+      largest.fill(0);
+      for (let index = 0; index < tail; index += 1) largest[queue[index]] = 1;
+      largestCount = tail;
+      bounds = { left, right, top, bottom };
     }
   }
 
-  const coverage = skinCount / Math.max(1, width * height);
-  if (right <= left || bottom <= top || coverage < 0.08) {
+  return {
+    mask: largest,
+    count: largestCount,
+    skinPixels,
+    bounds,
+    coverage: largestCount / Math.max(1, total),
+  };
+}
+
+function findThumbBounds(imageData) {
+  const { width, height } = imageData;
+  const region = findLargestSkinRegion(imageData);
+  if (
+    region.count < width * height * 0.08 ||
+    region.bounds.right <= region.bounds.left ||
+    region.bounds.bottom <= region.bounds.top
+  ) {
     return { x: 0, y: 0, width, height };
   }
 
-  const marginX = Math.round((right - left) * 0.055);
-  const marginY = Math.round((bottom - top) * 0.045);
+  const { left, right, top, bottom } = region.bounds;
+  const marginX = Math.round((right - left) * 0.10);
+  const marginY = Math.round((bottom - top) * 0.08);
   const x = Math.max(0, left - marginX);
   const y = Math.max(0, top - marginY);
   const farX = Math.min(width - 1, right + marginX);
   const farY = Math.min(height - 1, bottom + marginY);
-
   return {
     x,
     y,
@@ -272,71 +420,38 @@ function findThumbBounds(imageData) {
   };
 }
 
-function otsuThreshold(histogram, total) {
-  let sum = 0;
-  for (let value = 0; value < 256; value += 1) sum += value * histogram[value];
-
-  let backgroundWeight = 0;
-  let backgroundSum = 0;
-  let maximumVariance = -1;
-  let threshold = 127;
-
-  for (let value = 0; value < 256; value += 1) {
-    backgroundWeight += histogram[value];
-    if (!backgroundWeight) continue;
-    const foregroundWeight = total - backgroundWeight;
-    if (!foregroundWeight) break;
-    backgroundSum += value * histogram[value];
-    const backgroundMean = backgroundSum / backgroundWeight;
-    const foregroundMean = (sum - backgroundSum) / foregroundWeight;
-    const variance =
-      backgroundWeight * foregroundWeight *
-      (backgroundMean - foregroundMean) *
-      (backgroundMean - foregroundMean);
-    if (variance > maximumVariance) {
-      maximumVariance = variance;
-      threshold = value;
-    }
-  }
-  return threshold;
-}
-
 function processThumbImage(sourceCanvas) {
   const sourceContext = sourceCanvas.getContext('2d', { willReadFrequently: true });
+  if (!sourceContext) throw new Error('Could not read the camera image.');
   const sourceImage = sourceContext.getImageData(0, 0, sourceCanvas.width, sourceCanvas.height);
   const bounds = findThumbBounds(sourceImage);
-  const outputCanvas = document.createElement('canvas');
-  outputCanvas.width = bounds.width;
-  outputCanvas.height = bounds.height;
-
-  const outputContext = outputCanvas.getContext('2d', { willReadFrequently: true });
-  const croppedImage = sourceContext.getImageData(
-    bounds.x,
-    bounds.y,
-    bounds.width,
-    bounds.height,
-  );
+  const croppedImage = sourceContext.getImageData(bounds.x, bounds.y, bounds.width, bounds.height);
   const { width, height, data } = croppedImage;
   const pixelCount = width * height;
   const gray = new Uint8Array(pixelCount);
   const histogram = new Uint32Array(256);
+  const region = findLargestSkinRegion(croppedImage);
+  const skinMask = region.mask;
+  const skinCount = region.count;
 
   for (let pixel = 0, dataIndex = 0; pixel < pixelCount; pixel += 1, dataIndex += 4) {
-    const value = Math.round(
-      0.299 * data[dataIndex] +
-      0.587 * data[dataIndex + 1] +
-      0.114 * data[dataIndex + 2],
+    gray[pixel] = Math.round(
+      0.299 * data[dataIndex] + 0.587 * data[dataIndex + 1] + 0.114 * data[dataIndex + 2],
     );
-    gray[pixel] = value;
-    histogram[value] += 1;
+    if (skinMask[pixel]) histogram[gray[pixel]] += 1;
   }
 
-  const lowTarget = Math.floor(pixelCount * 0.02);
-  const highTarget = Math.floor(pixelCount * 0.98);
+  if (skinCount < pixelCount * 0.08) {
+    throw new Error('No clear thumb area was found. Place the thumb pad inside the guide and try again.');
+  }
+
+  // Calculate contrast from thumb-skin pixels only. Background texture and
+  // webcam noise are rendered white instead of becoming black speckles.
+  const lowTarget = Math.floor(skinCount * 0.04);
+  const highTarget = Math.floor(skinCount * 0.96);
   let cumulative = 0;
   let low = 0;
   let high = 255;
-
   for (let value = 0; value < 256; value += 1) {
     cumulative += histogram[value];
     if (cumulative >= lowTarget) {
@@ -344,7 +459,6 @@ function processThumbImage(sourceCanvas) {
       break;
     }
   }
-
   cumulative = 0;
   for (let value = 0; value < 256; value += 1) {
     cumulative += histogram[value];
@@ -354,69 +468,29 @@ function processThumbImage(sourceCanvas) {
     }
   }
 
-  const range = Math.max(30, high - low);
-  const stretched = new Uint8Array(pixelCount);
-  const stretchedHistogram = new Uint32Array(256);
-  for (let pixel = 0; pixel < pixelCount; pixel += 1) {
-    const value = Math.max(0, Math.min(255, Math.round(((gray[pixel] - low) * 255) / range)));
-    stretched[pixel] = value;
-    stretchedHistogram[value] += 1;
-  }
-
-  // Local adaptive thresholding brings out fine ridge detail under uneven lighting.
-  const integralWidth = width + 1;
-  const integral = new Uint32Array((width + 1) * (height + 1));
-  for (let y = 1; y <= height; y += 1) {
-    let rowSum = 0;
-    for (let x = 1; x <= width; x += 1) {
-      rowSum += stretched[(y - 1) * width + (x - 1)];
-      integral[y * integralWidth + x] =
-        integral[(y - 1) * integralWidth + x] + rowSum;
-    }
-  }
-
-  const radius = Math.max(9, Math.round(Math.min(width, height) * 0.035));
+  const range = Math.max(38, high - low);
+  const outputCanvas = document.createElement('canvas');
+  outputCanvas.width = width;
+  outputCanvas.height = height;
+  const outputContext = outputCanvas.getContext('2d', { willReadFrequently: true });
+  if (!outputContext) throw new Error('Could not enhance the camera image.');
   const output = outputContext.createImageData(width, height);
-  let blackPixels = 0;
 
-  for (let y = 0; y < height; y += 1) {
-    const y1 = Math.max(0, y - radius);
-    const y2 = Math.min(height, y + radius + 1);
-    for (let x = 0; x < width; x += 1) {
-      const x1 = Math.max(0, x - radius);
-      const x2 = Math.min(width, x + radius + 1);
-      const area = (x2 - x1) * (y2 - y1);
-      const sum =
-        integral[y2 * integralWidth + x2] -
-        integral[y1 * integralWidth + x2] -
-        integral[y2 * integralWidth + x1] +
-        integral[y1 * integralWidth + x1];
-      const localMean = sum / Math.max(1, area);
-      const value = stretched[y * width + x];
-      const isBlack = value < localMean - 5;
-      const outputValue = isBlack ? 0 : 255;
-      if (isBlack) blackPixels += 1;
-      const index = (y * width + x) * 4;
-      output.data[index] = outputValue;
-      output.data[index + 1] = outputValue;
-      output.data[index + 2] = outputValue;
+  for (let pixel = 0; pixel < pixelCount; pixel += 1) {
+    const index = pixel * 4;
+    if (!skinMask[pixel]) {
+      output.data[index] = 250;
+      output.data[index + 1] = 250;
+      output.data[index + 2] = 250;
       output.data[index + 3] = 255;
+      continue;
     }
+    const value = Math.max(24, Math.min(238, Math.round(32 + ((gray[pixel] - low) * 196) / range)));
+    output.data[index] = value;
+    output.data[index + 1] = value;
+    output.data[index + 2] = value;
+    output.data[index + 3] = 255;
   }
-
-  const blackRatio = blackPixels / Math.max(1, pixelCount);
-  if (blackRatio < 0.025 || blackRatio > 0.62) {
-    const threshold = otsuThreshold(stretchedHistogram, pixelCount);
-    for (let pixel = 0; pixel < pixelCount; pixel += 1) {
-      const outputValue = stretched[pixel] <= threshold ? 0 : 255;
-      const index = pixel * 4;
-      output.data[index] = outputValue;
-      output.data[index + 1] = outputValue;
-      output.data[index + 2] = outputValue;
-      output.data[index + 3] = 255;
-    }
-  }
-
   outputContext.putImageData(output, 0, 0);
   return output;
 }
@@ -502,8 +576,23 @@ export function Camera({ kind, onCapture, onClose }) {
         const capabilities = track?.getCapabilities?.();
         setTorchAvailable(Boolean(capabilities?.torch));
 
+        const cameraEnhancements = [];
         if (capabilities?.focusMode?.includes?.('continuous')) {
-          await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+          cameraEnhancements.push({ focusMode: 'continuous' });
+        }
+        if (capabilities?.exposureMode?.includes?.('continuous')) {
+          cameraEnhancements.push({ exposureMode: 'continuous' });
+        }
+        if (capabilities?.whiteBalanceMode?.includes?.('continuous')) {
+          cameraEnhancements.push({ whiteBalanceMode: 'continuous' });
+        }
+        if (capabilities?.zoom?.max > 1) {
+          cameraEnhancements.push({
+            zoom: Math.min(capabilities.zoom.max, Math.max(capabilities.zoom.min || 1, 1.35)),
+          });
+        }
+        if (cameraEnhancements.length) {
+          await track.applyConstraints({ advanced: cameraEnhancements }).catch(() => {});
         }
 
         if (!video.current) throw new Error('Camera preview could not be started.');
@@ -512,7 +601,7 @@ export function Camera({ kind, onCapture, onClose }) {
 
         if (!cancelled) {
           setReady(true);
-          setStatus(isThumb ? 'Place the pad of your thumb inside the oval.' : 'Camera ready.');
+          setStatus(isThumb ? 'Place only the thumb pad inside the oval. Keep your face away.' : 'Camera ready.');
         }
       } catch (cameraError) {
         if (!cancelled) {
@@ -617,30 +706,65 @@ export function Camera({ kind, onCapture, onClose }) {
 
     const analysisCanvas = document.createElement('canvas');
     let stopped = false;
-
-    const timer = window.setInterval(() => {
-      if (stopped || capturing.current) return;
-      if (!drawThumbCrop(video.current, analysisCanvas, ANALYSIS_WIDTH)) return;
-
-      const result = analyseFingerprint(analysisCanvas, previousFrame.current);
-      previousFrame.current = result.gray;
-
-      if (!result.qualityOkay) {
-        stableFrames.current = 0;
-        setProgress(0);
-        setStatus(result.message);
-        return;
+    let checking = false;
+    let faceDetector = null;
+    try {
+      if (typeof window.FaceDetector === 'function') {
+        faceDetector = new window.FaceDetector({ fastMode: true, maxDetectedFaces: 1 });
       }
+    } catch {
+      faceDetector = null;
+    }
 
-      stableFrames.current += 1;
-      const nextProgress = Math.min(stableFrames.current / STABLE_FRAME_COUNT, 1);
-      setProgress(nextProgress);
-      setStatus(result.message);
+    const timer = window.setInterval(async () => {
+      if (stopped || capturing.current || checking) return;
+      checking = true;
+      try {
+        if (!drawThumbCrop(video.current, analysisCanvas, ANALYSIS_WIDTH)) return;
 
-      if (stableFrames.current >= STABLE_FRAME_COUNT) {
-        stopped = true;
-        window.clearInterval(timer);
-        captureFunction.current?.();
+        if (faceDetector) {
+          try {
+            const faces = await faceDetector.detect(analysisCanvas);
+            if (faces.length) {
+              stableFrames.current = 0;
+              setProgress(0);
+              setStatus('Face detected. Move your face away and place only the thumb pad inside the oval.');
+              return;
+            }
+          } catch {
+            faceDetector = null;
+          }
+        }
+
+        const result = analyseFingerprint(analysisCanvas, previousFrame.current);
+        previousFrame.current = result.gray;
+
+        if (result.faceLike) {
+          stableFrames.current = 0;
+          setProgress(0);
+          setStatus('Face-like image detected. Only the thumb pad should be inside the guide.');
+          return;
+        }
+
+        if (!result.qualityOkay) {
+          stableFrames.current = 0;
+          setProgress(0);
+          setStatus(result.message);
+          return;
+        }
+
+        stableFrames.current += 1;
+        const nextProgress = Math.min(stableFrames.current / STABLE_FRAME_COUNT, 1);
+        setProgress(nextProgress);
+        setStatus(result.message);
+
+        if (stableFrames.current >= STABLE_FRAME_COUNT) {
+          stopped = true;
+          window.clearInterval(timer);
+          captureFunction.current?.();
+        }
+      } finally {
+        checking = false;
       }
     }, FRAME_INTERVAL_MS);
 
@@ -696,7 +820,7 @@ export function Camera({ kind, onCapture, onClose }) {
     setError('');
     setProgress(0);
     setInverted(false);
-    setStatus('Place the pad of your thumb inside the oval.');
+    setStatus('Place only the thumb pad inside the oval. Keep your face away.');
   }
 
   function acceptCapture() {
@@ -712,7 +836,7 @@ export function Camera({ kind, onCapture, onClose }) {
         .thumb-camera-workflow { display:flex; flex-direction:column; gap:12px; }
         .thumb-camera-stage { position:relative; width:min(100%, 390px); height:min(56vh, 450px); min-height:300px; margin:0 auto; overflow:hidden; border-radius:13px; background:#05080b; display:grid; place-items:center; }
         .thumb-camera-stage video { width:100%; height:100%; object-fit:cover; display:block; }
-        .thumb-camera-stage .thumb-live-oval { position:absolute; left:50%; top:50%; width:49%; height:70%; transform:translate(-50%,-50%); border:3px solid #e0b54c; border-radius:50%; box-shadow:0 0 0 999px rgba(0,0,0,.48); pointer-events:none; transition:border-color .18s ease, box-shadow .18s ease; }
+        .thumb-camera-stage .thumb-live-oval { position:absolute; left:50%; top:50%; width:48%; height:36%; transform:translate(-50%,-50%); border:3px solid #e0b54c; border-radius:50%; box-shadow:0 0 0 999px rgba(0,0,0,.48); pointer-events:none; transition:border-color .18s ease, box-shadow .18s ease; }
         .thumb-camera-stage .thumb-live-oval.detected { border-color:#66d2a0; }
         .thumb-camera-stage .thumb-live-oval.ready { border-color:#35d59a; box-shadow:0 0 0 999px rgba(0,0,0,.42), 0 0 18px rgba(53,213,154,.45); }
         .thumb-camera-stage .thumb-live-message { position:absolute; top:18px; left:50%; transform:translateX(-50%); width:max-content; max-width:90%; padding:9px 14px; border-radius:22px; background:rgba(0,0,0,.68); color:#f3c65c; font-size:12px; text-align:center; pointer-events:none; }
@@ -732,7 +856,7 @@ export function Camera({ kind, onCapture, onClose }) {
         .thumb-light-row .btn { font-size:11px; }
         @media (max-width: 520px) {
           .thumb-camera-stage, .thumb-result-frame { width:100%; height:min(54vh, 430px); min-height:280px; }
-          .thumb-camera-stage .thumb-live-oval { width:54%; height:70%; }
+          .thumb-camera-stage .thumb-live-oval { width:48%; height:36%; }
           .thumb-result-actions { display:grid; grid-template-columns:1fr 1fr; }
           .thumb-result-actions .btn:last-child { grid-column:1 / -1; }
         }
@@ -786,7 +910,7 @@ export function Camera({ kind, onCapture, onClose }) {
                         {processing ? 'Taking the photo...' : progress >= 1 ? 'Scan complete' : 'Position your thumb'}
                       </div>
                       <div className="thumb-stage-hint">
-                        Hold your thumb flat, pad facing the camera and inside the oval. Use a bright light if needed.
+                        Keep your face outside the guide. Place only the thumb pad close to the lens, inside the oval, and hold it still in bright even light.
                       </div>
                     </>
                   )}

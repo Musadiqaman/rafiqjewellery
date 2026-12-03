@@ -15,21 +15,21 @@ function weightSearchConditions(value, allowBareInteger = false) {
       .replace(/[\s/·|,;:+()[\]{}-]/g, '');
     if (remainder) return null;
     return matches.map((match) => {
-      const value = Number(match[1]),
+      const amount = Number(match[1]),
         precision = (match[1].split('.')[1] || '').length,
-        tolerance = 0.5 * 10 ** -precision,
-        field = /^tolas?$/i.test(match[2]) ? 'tola' : 'grams';
-      return { [field]: { $gte: Math.max(0, value - tolerance), $lt: value + tolerance } };
+        field = /^tolas?$/i.test(match[2]) ? 'tola' : 'grams',
+        tolerance = precision ? 0.5 * 10 ** -precision : field === 'tola' ? 0.00005 : 0.5;
+      return { [field]: { $gte: Math.max(0, amount - tolerance), $lt: amount + tolerance } };
     });
   }
 
-  if (/^\d+(?:\.\d+)?$/.test(trimmed) && (allowBareInteger || trimmed.includes('.'))) {
-    const value = Number(trimmed),
-      precision = (trimmed.split('.')[1] || '').length,
-      tolerance = 0.5 * 10 ** -precision;
-    return [{ grams: { $gte: Math.max(0, value - tolerance), $lt: value + tolerance } }];
-  }
-  return null;
+  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) return null;
+  const precision = (trimmed.split('.')[1] || '').length;
+  if (!precision && !allowBareInteger) return null;
+  const field = !precision || precision >= 4 ? 'tola' : 'grams';
+  const amount = Number(trimmed);
+  const tolerance = precision ? 0.5 * 10 ** -precision : 0.00005;
+  return [{ [field]: { $gte: Math.max(0, amount - tolerance), $lt: amount + tolerance } }];
 }
 
 function phoneSearchConditions(digits) {
@@ -59,6 +59,12 @@ export function buildQuery(raw) {
       throw new HttpError(400, 'Invalid date range');
     clauses.push({ purchasedAt: d });
   }
+  if (input.minGrams != null || input.maxGrams != null) {
+    const range = {};
+    if (input.minGrams != null) range.$gte = input.minGrams;
+    if (input.maxGrams != null) range.$lte = input.maxGrams;
+    clauses.push({ grams: range });
+  }
   if (input.status === 'void') clauses.push({ voided: true });
   else if (input.status === 'active') clauses.push({ voided: false });
   if (input.q) {
@@ -66,7 +72,13 @@ export function buildQuery(raw) {
       numericSearch = /^[\d\s+().-]+$/.test(input.q) && digits.length >= 2,
       looksLikePhone = /^(0?3|92|0092)/.test(digits),
       trimmed = input.q.trim(),
-      weightConditions = weightSearchConditions(trimmed, input.field === 'weight'),
+      explicitWeight = /\b(?:g|grams?|tolas?)\b/i.test(trimmed),
+      compactTola = /^\d$/.test(trimmed) || /^\d+\.\d{4,}$/.test(trimmed),
+      compactGrams = /^\d+\.\d{1,3}$/.test(trimmed),
+      weightConditions =
+        input.field === 'weight' || explicitWeight || compactTola || compactGrams
+          ? weightSearchConditions(trimmed, true)
+          : null,
       field =
         input.field === 'all'
           ? weightConditions
@@ -75,7 +87,7 @@ export function buildQuery(raw) {
               ? looksLikePhone
                 ? 'phoneOrCnic'
                 : 'cnic'
-              : /^RJ-/i.test(input.q)
+              : /^\d+$/.test(trimmed) || /^RJ-/i.test(input.q)
                 ? 'reference'
                 : 'name'
           : input.field;
@@ -84,16 +96,22 @@ export function buildQuery(raw) {
       const conditions = weightConditions || weightSearchConditions(trimmed, true);
       if (!conditions)
         throw new HttpError(400, 'Enter a weight in grams or tola, e.g. 11.664g or 1 tola');
-      clauses.push(conditions.length === 1 ? conditions[0] : { $or: conditions });
+      const alternatives = [...conditions];
+      if (input.field === 'all' && /^\d$/.test(trimmed)) alternatives.push({ reference: trimmed });
+      clauses.push(alternatives.length === 1 ? alternatives[0] : { $or: alternatives });
     }
 
     if (field === 'cnic') {
       if (!/^\d{2,13}$/.test(digits))
         throw new HttpError(400, 'Enter at least the first 2 CNIC digits (maximum 13)');
-      clauses.push(
+      const cnicCondition =
         digits.length === 13
           ? { 'customer.cnic': digits }
-          : { 'customer.cnic': { $regex: '^' + escapeRegex(digits) } },
+          : { 'customer.cnic': { $regex: '^' + escapeRegex(digits) } };
+      clauses.push(
+        input.field === 'all' && /^\d+$/.test(trimmed)
+          ? { $or: [cnicCondition, { reference: trimmed }] }
+          : cnicCondition,
       );
     }
 
@@ -112,11 +130,20 @@ export function buildQuery(raw) {
               : { 'customer.cnic': { $regex: '^' + escapeRegex(digits) } },
           );
         }
+        if (input.field === 'all' && /^\d+$/.test(trimmed)) alternatives.push({ reference: trimmed });
         clauses.push({ $or: alternatives });
       }
     }
 
-    if (field === 'name') clauses.push({ 'customer.namePrefixes': normalizeName(input.q) });
+    if (field === 'name') {
+      clauses.push({
+        $or: [
+          { 'customer.namePrefixes': normalizeName(input.q) },
+          { 'customer.city': { $regex: escapeRegex(trimmed), $options: 'i' } },
+        ],
+      });
+    }
+    if (field === 'city') clauses.push({ 'customer.city': { $regex: escapeRegex(trimmed), $options: 'i' } });
     if (field === 'reference')
       clauses.push({ reference: { $regex: '^' + escapeRegex(input.q.toUpperCase()) } });
   }

@@ -15,20 +15,32 @@ export const getSystem = async (_req, res) =>
 
 export const getSettings = async (req, res) => {
   const settings = await Settings.findById('shop').lean();
-  if (req.user.role === 'cashier' && settings) {
+  if (!settings) return res.json(settings);
+  const normalized = {
+    ...settings,
+    entryBlockStartTime: settings.entryBlockStartTime || settings.entryCloseTime || null,
+    entryBlockEndTime: settings.entryBlockEndTime || (settings.entryCloseTime ? '00:00' : null),
+  };
+  if (req.user.role === 'cashier') {
     return res.json({
-      shopName: settings.shopName,
-      ratePaisa: settings.ratePaisa,
-      receiptSize: settings.receiptSize,
-      scannerUrl: settings.scannerUrl,
+      shopName: normalized.shopName,
+      ratePaisa: normalized.ratePaisa,
+      receiptSize: normalized.receiptSize,
+      scannerUrl: normalized.scannerUrl,
+      entryBlockStartTime: normalized.entryBlockStartTime,
+      entryBlockEndTime: normalized.entryBlockEndTime,
     });
   }
-  res.json(settings);
+  res.json(normalized);
 };
 
 export const patchSettings = async (req, res) => {
   const d = settingsSchema.parse(req.body),
-    r = await Settings.findByIdAndUpdate('shop', { $set: d }, { new: true });
+    r = await Settings.findByIdAndUpdate(
+      'shop',
+      { $set: d, $unset: { entryCloseDate: 1, entryCloseTime: 1 } },
+      { new: true },
+    );
   await audit(req, 'settings.updated');
   res.json(r);
 };

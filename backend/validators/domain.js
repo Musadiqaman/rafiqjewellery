@@ -2,8 +2,8 @@ import { z } from 'zod';
 export const GRAMS_PER_TOLA = 11.664;
 export const roles = ['admin', 'cashier'];
 export const permissions = {
-  admin: ['read', 'create', 'export', 'rate', 'void', 'delete', 'settings', 'users', 'activity', 'receipt', 'password'],
-  cashier: ['create', 'activity', 'receipt'],
+  admin: ['read', 'create', 'export', 'rate', 'void', 'delete', 'edit', 'settings', 'users', 'activity', 'receipt', 'password'],
+  cashier: ['create', 'rate', 'activity', 'receipt'],
 };
 export const can = (role, permission) => permissions[role]?.includes(permission) || false;
 export const normalizeName = (s) => s.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
@@ -44,12 +44,15 @@ export const weightSchema = z
     (w) => (w.mode === 'grams' ? w.grams : w.tola + w.masha / 12 + w.ratti / 96) > 0,
     'Enter a weight greater than zero',
   );
-export function calculate(w, ratePaisa) {
+export function calculate(w, ratePaisa, carat = 24) {
   const tola = w.mode === 'grams' ? w.grams / GRAMS_PER_TOLA : w.tola + w.masha / 12 + w.ratti / 96;
-  const totalPaisa = Math.round(tola * ratePaisa);
+  const purity = carat == null || carat === '' ? 24 : Number(carat);
+  const caratRatePaisa = Math.round((Number(ratePaisa) * purity) / 24);
+  const totalPaisa = Math.round((tola * Number(ratePaisa) * purity) / 24);
   return {
     tola,
     grams: Math.round(tola * GRAMS_PER_TOLA * 1e6) / 1e6,
+    caratRatePaisa,
     grossPaisa: totalPaisa,
     totalPaisa,
   };
@@ -89,9 +92,11 @@ export const entrySchema = z
         name: plain(100).default(''),
         cnic: plain(15).default('').transform(cnicDigits),
         phone: plain(20).default(''),
+        city: plain(80).default(''),
       })
       .strict()
       .default({}),
+    remarks: plain(1000).default(''),
     photoIds: z.array(id).max(8).default([]),
     signatureId: id.nullable().default(null),
     thumbId: id.nullable().default(null),
@@ -106,6 +111,35 @@ export const entrySchema = z
     if (v.customer.phone && !/^\+?[\d\s-]{7,20}$/.test(v.customer.phone))
       issue('customer.phone', 'Enter a valid phone number');
     if (v.thumbId && !v.thumbSource) issue('thumbSource', 'Select the thumb image source');
+  });
+export const purchaseEditSchema = z
+  .object({
+    weight: weightSchema,
+    ratePaisa: z.number().int().min(100).max(1000000000),
+    items: z.array(plain(60).min(1)).max(12).default([]),
+    carat: z.number().min(1).max(24).nullable().default(null),
+    customer: z
+      .object({
+        name: plain(100).default(''),
+        cnic: plain(15).default('').transform(cnicDigits),
+        phone: plain(20).default(''),
+        city: plain(80).default(''),
+      })
+      .strict(),
+    remarks: plain(1000).default(''),
+    photoIds: z.array(id).max(8).optional(),
+    signatureId: id.nullable().optional(),
+    thumbId: id.nullable().optional(),
+    thumbSource: z.enum(['scanner', 'camera', 'upload', 'ink']).nullable().optional(),
+  })
+  .strict()
+  .superRefine((v, c) => {
+    if (v.thumbId && !v.thumbSource)
+      c.addIssue({ code: 'custom', path: ['thumbSource'], message: 'Select the thumb image source' });
+    if (v.customer.cnic && !/^\d{13}$/.test(v.customer.cnic))
+      c.addIssue({ code: 'custom', path: ['customer', 'cnic'], message: 'Enter a valid 13-digit CNIC or leave it blank' });
+    if (v.customer.phone && !/^\+?[\d\s-]{7,20}$/.test(v.customer.phone))
+      c.addIssue({ code: 'custom', path: ['customer', 'phone'], message: 'Enter a valid phone number' });
   });
 export const passwordSchema = z
   .string()
@@ -142,6 +176,8 @@ export const settingsSchema = z
     address: plain(300),
     phone: plain(30),
     receiptSize: z.enum(['a4', '80mm', '58mm']),
+    entryBlockStartTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/).nullable().default(null),
+    entryBlockEndTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/).nullable().default(null),
     scannerUrl: z
       .string()
       .max(200)
@@ -160,21 +196,41 @@ export const settingsSchema = z
         'Unknown affidavit placeholder',
       ),
   })
-  .strict();
+  .strict()
+  .superRefine((value, context) => {
+    const hasStart = Boolean(value.entryBlockStartTime);
+    const hasEnd = Boolean(value.entryBlockEndTime);
+    if (hasStart !== hasEnd) {
+      context.addIssue({
+        code: 'custom',
+        path: [hasStart ? 'entryBlockEndTime' : 'entryBlockStartTime'],
+        message: 'Set both pause start and reopen times, or leave both blank.',
+      });
+    } else if (hasStart && value.entryBlockStartTime === value.entryBlockEndTime) {
+      context.addIssue({
+        code: 'custom',
+        path: ['entryBlockEndTime'],
+        message: 'Pause start and reopen times must be different.',
+      });
+    }
+  });
 export const renderAffidavit = (template, values) =>
   template.replace(/\{\{(\w+)\}\}/g, (_, k) => String(values[k] ?? ''));
 export const listSchema = z
   .object({
     q: z.string().trim().max(100).default(''),
-    field: z.enum(['all', 'name', 'cnic', 'phone', 'reference', 'weight']).default('all'),
+    field: z.enum(['all', 'name', 'cnic', 'phone', 'reference', 'weight', 'city']).default('all'),
     from: z.iso.date().optional(),
     to: z.iso.date().optional(),
+    minGrams: z.coerce.number().min(0).max(100000).optional(),
+    maxGrams: z.coerce.number().min(0).max(100000).optional(),
     status: z.enum(['all', 'active', 'void']).default('all'),
     cursor: z.string().max(2000).optional(),
     limit: z.coerce.number().int().min(1).max(100).default(25),
   })
   .strict()
-  .refine((v) => !v.from || !v.to || v.from <= v.to, 'Start date must be before end date');
+  .refine((v) => !v.from || !v.to || v.from <= v.to, 'Start date must be before end date')
+  .refine((v) => v.minGrams == null || v.maxGrams == null || v.minGrams <= v.maxGrams, 'Minimum weight must not exceed maximum weight');
 export const csvCell = (value) => {
   let s = String(value ?? '');
   if (/^\s*[=+@-]/.test(s)) s = "'" + s;

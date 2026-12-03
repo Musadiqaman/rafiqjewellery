@@ -4,6 +4,7 @@ import {
   deletePurchase,
   publicPurchase,
   visiblePurchase,
+  updatePurchase,
 } from '../services/purchases.js';
 import { Types } from 'mongoose';
 import { z } from 'zod';
@@ -50,7 +51,7 @@ export const getRecords = async (req, res) => {
   const q = buildQuery(req.query),
     rows = await Purchase.find(q.filter)
       .select(
-        'reference purchasedAt customer.name customer.cnic items carat grams tola totalPaisa evidenceStatus voided createdByName',
+        'reference purchasedAt customer.name customer.cnic customer.city items carat grams tola ratePaisa caratRatePaisa totalPaisa evidenceStatus voided createdByName createdByRole remarks',
       )
       .sort({ purchasedAt: -1, _id: -1 })
       .limit(q.input.limit + 1)
@@ -113,6 +114,26 @@ export const getRecordsExportCsv = async (req, res) => {
   res.end();
 };
 
+export const getRecordsExportJson = async (req, res) => {
+  const q = buildQuery(req.query),
+    count = await Purchase.countDocuments(q.base).maxTimeMS(5000);
+  if (count > 10000)
+    throw new HttpError(400, 'Narrow the date or weight range to 10,000 records or fewer');
+  const rows = await Purchase.find(q.base)
+    .select('reference purchasedAt customer.name customer.cnic customer.phone customer.city items carat grams tola ratePaisa caratRatePaisa totalPaisa evidenceStatus voided createdByName createdByRole remarks')
+    .sort({ purchasedAt: -1, _id: -1 })
+    .limit(10000)
+    .lean()
+    .maxTimeMS(10000);
+  await audit(req, 'records.export', `PDF requested for ${rows.length} records`);
+  res.json({ items: rows, count: rows.length });
+};
+
+export const patchRecordsId = async (req, res) => {
+  if (!Types.ObjectId.isValid(String(req.params.id))) throw new HttpError(404, 'Record not found');
+  res.json(await updatePurchase(req.params.id, req.body, req));
+};
+
 export const getRecordsId = async (req, res) => {
   if (!Types.ObjectId.isValid(String(req.params.id))) throw new HttpError(404, 'Record not found');
   const r = await Purchase.findOne({
@@ -168,7 +189,7 @@ export const getDashboard = async (req, res) => {
     ]).option({ maxTimeMS: 5000 }),
     Purchase.find(q.filter)
       .select(
-        'reference purchasedAt customer.name customer.cnic items carat grams tola totalPaisa evidenceStatus voided createdByName',
+        'reference purchasedAt customer.name customer.cnic customer.city items carat grams tola ratePaisa caratRatePaisa totalPaisa evidenceStatus voided createdByName createdByRole remarks',
       )
       .sort({ purchasedAt: -1, _id: -1 })
       .limit(q.input.limit + 1)
