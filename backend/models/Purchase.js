@@ -46,7 +46,7 @@ const purchase = new Schema(
     deleted: { type: Boolean, default: false },
     deleteReason: String,
     deletedAt: Date,
-    deletedBy: ObjectId,
+    deletedBy: { type: ObjectId, ref: 'User' },
     createdBy: ObjectId,
     createdByName: String,
     createdByRole: String,
@@ -61,6 +61,7 @@ for (const fields of [
   { 'customer.city': 1, purchasedAt: -1, _id: -1 },
   { evidenceStatus: 1, voided: 1, purchasedAt: -1, _id: -1 },
   { voided: 1, purchasedAt: -1, _id: -1 },
+  { state: 1, deleted: 1, deletedAt: -1, _id: -1 },
 ])
   purchase.index(fields);
 purchase.index({ state: 1, createdAt: 1 });

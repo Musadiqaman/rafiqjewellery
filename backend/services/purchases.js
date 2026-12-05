@@ -1,5 +1,5 @@
 import { Types } from 'mongoose';
-import { Purchase, Settings, Media, Counter } from '../models/index.js';
+import { Purchase, Settings, Media, Counter, Audit } from '../models/index.js';
 import {
   entrySchema,
   purchaseEditSchema,
@@ -12,7 +12,7 @@ import {
 } from '../validators/domain.js';
 import { isWithinDailyWindow } from '../utils/timeWindow.js';
 import { HttpError, hash } from '../middlewares/security.js';
-import { auditEvent, tryFlushAudit } from './audit.js';
+import { auditEvent, flushAudit, tryFlushAudit } from './audit.js';
 
 export const visiblePurchase = { state: { $nin: ['pending', 'failed'] }, deleted: { $ne: true } };
 export function publicPurchase(doc) {
@@ -440,7 +440,13 @@ export async function voidPurchase(id, reason, req) {
 }
 
 export async function deletePurchase(id, reason, req) {
-  const event = auditEvent(req, 'record.deleted', reason, id, `purchase:${id}:deleted`);
+  const event = auditEvent(
+    req,
+    'record.deleted',
+    reason,
+    id,
+    `purchase:${id}:deleted:${req.requestId || new Date().toISOString()}`,
+  );
   const record = await Purchase.findOneAndUpdate(
     { _id: id, ...visiblePurchase, deleted: { $ne: true } },
     {
@@ -458,4 +464,87 @@ export async function deletePurchase(id, reason, req) {
   if (!record) throw new HttpError(409, 'Purchase is missing or has already been deleted');
   await tryFlushAudit(Purchase, id);
   return publicPurchase(record);
+}
+
+export async function restorePurchase(id, req) {
+  const event = auditEvent(
+    req,
+    'record.restored',
+    'Restored purchase to active records',
+    id,
+    `purchase:${id}:restored:${req.requestId || new Date().toISOString()}`,
+  );
+  const record = await Purchase.findOneAndUpdate(
+    { _id: id, state: { $nin: ['pending', 'failed'] }, deleted: true },
+    {
+      $set: { deleted: false, auditPending: true },
+      $unset: { deleteReason: 1, deletedAt: 1, deletedBy: 1 },
+      $push: { auditEvents: event },
+    },
+    { new: true, runValidators: true },
+  );
+  if (!record) throw new HttpError(409, 'Purchase is not in Trash or has already been restored');
+  await tryFlushAudit(Purchase, id);
+  return publicPurchase(record);
+}
+
+export async function permanentlyDeletePurchase(id, req) {
+  const existing = await Purchase.findOne({
+    _id: id,
+    state: { $nin: ['pending', 'failed'] },
+    deleted: true,
+  }).lean();
+  if (!existing) throw new HttpError(409, 'Purchase is not in Trash or has already been removed');
+
+  // Flush the purchase's embedded audit trail before deleting its source document.
+  if (existing.auditPending) await flushAudit(Purchase, id);
+
+  const auditRow = await Audit.create({
+    actorId: req.user?._id,
+    actorName: req.user?.name,
+    action: 'record.permanent_delete_pending',
+    detail: `Permanent deletion requested for ${existing.reference}`,
+    recordId: id,
+    requestId: req.requestId,
+  });
+
+  let removed;
+  try {
+    removed = await Purchase.findOneAndDelete({
+      _id: id,
+      state: 'committed',
+      deleted: true,
+    }).lean();
+  } catch (error) {
+    await Audit.updateOne(
+      { _id: auditRow._id },
+      { $set: { action: 'record.permanent_delete_failed', detail: `Could not permanently delete ${existing.reference}` } },
+    ).catch(() => {});
+    throw error;
+  }
+  if (!removed) {
+    await Audit.updateOne(
+      { _id: auditRow._id },
+      { $set: { action: 'record.permanent_delete_cancelled', detail: `Purchase ${existing.reference} changed before deletion` } },
+    ).catch(() => {});
+    throw new HttpError(409, 'Purchase changed before permanent deletion');
+  }
+
+  await Audit.updateOne(
+    { _id: auditRow._id },
+    {
+      $set: {
+        action: 'record.permanently_deleted',
+        detail: `Permanently deleted ${existing.reference}. Previous deletion reason: ${existing.deleteReason || 'not recorded'}`,
+      },
+    },
+  ).catch((error) => {
+    console.error('Permanent deletion audit status update is pending.', error?.name || 'Error');
+  });
+
+  return {
+    id: String(existing._id),
+    reference: existing.reference,
+    customerName: existing.customer?.name || '',
+  };
 }

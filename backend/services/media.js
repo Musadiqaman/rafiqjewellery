@@ -57,6 +57,30 @@ export async function readMedia(m) {
   decipher.setAuthTag(Buffer.from(m.tag, 'hex'));
   return Buffer.concat([decipher.update(Buffer.concat(chunks)), decipher.final()]);
 }
+
+export async function purgeRecordMedia(recordId) {
+  const items = await Media.find({ recordId }).select('_id fileId').lean();
+  let removed = 0;
+  for (const item of items) {
+    try {
+      await bucket().delete(item.fileId);
+    } catch (error) {
+      const message = String(error?.message || '');
+      const missingFile = /file not found|no file/i.test(message) || error?.code === 26;
+      if (!missingFile) {
+        await Media.updateOne(
+          { _id: item._id, recordId },
+          { $unset: { recordId: 1 }, $set: { expiresAt: new Date(0) } },
+        ).catch(() => {});
+        throw error;
+      }
+    }
+    await Media.deleteOne({ _id: item._id, recordId });
+    removed++;
+  }
+  return removed;
+}
+
 export async function cleanUploads() {
   let count = 0;
   while (true) {
@@ -90,14 +114,25 @@ export async function cleanUploads() {
       );
       continue;
     }
-    const m = await Media.findOneAndDelete({
+    const m = await Media.findOne({
       _id: candidate._id,
       recordId: { $exists: false },
       expiresAt: { $lt: new Date() },
-    });
+    }).lean();
     if (!m) continue;
-    await bucket().delete(m.fileId);
-    count++;
+    try {
+      await bucket().delete(m.fileId);
+    } catch (error) {
+      const message = String(error?.message || '');
+      const missingFile = /file not found|no file/i.test(message) || error?.code === 26;
+      if (!missingFile) throw error;
+    }
+    const removed = await Media.findOneAndDelete({
+      _id: m._id,
+      recordId: { $exists: false },
+      expiresAt: { $lt: new Date() },
+    });
+    if (removed) count++;
   }
   return count;
 }

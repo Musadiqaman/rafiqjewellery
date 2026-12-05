@@ -4778,3 +4778,136 @@ select option:disabled {
     font-weight: 700 !important;
   }
 }
+
+
+/* Admin-only purchase trash */
+.trash-page {
+  margin-top: 0;
+}
+.trash-heading {
+  align-items: flex-start;
+  gap: 14px;
+  margin-bottom: 14px;
+}
+.trash-heading h2 {
+  margin: 0 0 4px;
+}
+.trash-heading p {
+  margin: 0;
+}
+.trash-count {
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+}
+.trash-list {
+  display: grid;
+  gap: 10px;
+}
+.trash-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 15px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #fff;
+}
+.trash-item-main {
+  min-width: 0;
+  flex: 1;
+}
+.trash-item-title {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--navy);
+  font-size: 13px;
+}
+.trash-item-title > strong:first-child {
+  overflow-wrap: anywhere;
+}
+.trash-amount {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.trash-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-top: 7px;
+  color: var(--muted);
+  font-size: 10px;
+}
+.trash-item-by {
+  margin-top: 7px;
+  color: #718693;
+  font-size: 10px;
+}
+.trash-item-by b {
+  color: var(--navy);
+}
+.trash-reason {
+  margin-top: 6px;
+  color: #805f28;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.trash-reason span {
+  font-weight: 700;
+}
+.trash-item-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 7px;
+}
+.trash-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid #efc8c4;
+  border-radius: 8px;
+  background: #fff7f6;
+  color: #8b302a;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.trash-warning svg {
+  flex: 0 0 auto;
+}
+.trash-confirm > p {
+  margin: 14px 0 8px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+@media (max-width: 800px) {
+  .trash-item {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 12px;
+    padding: 12px;
+  }
+  .trash-item-title {
+    font-size: 12px;
+  }
+  .trash-item-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  .trash-item-actions .btn {
+    justify-content: center;
+    min-width: 0;
+    padding-inline: 8px;
+    font-size: 10px;
+  }
+  .trash-heading {
+    align-items: center;
+  }
+}

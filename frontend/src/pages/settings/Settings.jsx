@@ -7,10 +7,12 @@ import {
   Save,
   Plus,
   Shield,
+  Trash2,
 } from 'lucide-react';
 import { can, roles, DEFAULT_AFFIDAVIT, AFFIDAVIT_FIELDS } from '../../lib/domain.js';
 import { api, post, patch, setAccessToken, REVIEW_ONLY, dateLabel } from '../../lib/api';
 import { Field, Notice, Spinner, Modal, SelectControl } from '../../components/ui';
+import { TrashPage } from './Trash.jsx';
 
 const SCANNER_TOKEN_KEY = 'rafiqScannerPairingToken';
 function readScannerToken() {
@@ -128,6 +130,7 @@ export function Settings({ user, shop }) {
         ['team', 'Team', Users],
         ['security', 'Security', Shield],
         ['activity', 'Activity', FileText],
+        ['trash', 'Trash', Trash2],
       ]
     : user.role === 'cashier'
       ? [
@@ -382,6 +385,7 @@ export function Settings({ user, shop }) {
           </button>
         </form>
       )}
+      {tab === 'trash' && admin && <TrashPage />}
       {tab === 'activity' && (
         <section className="card settings-card">
           <h2>{admin ? 'Recent activity' : 'My activity'}</h2>

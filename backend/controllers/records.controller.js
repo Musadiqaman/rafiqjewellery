@@ -2,6 +2,8 @@ import {
   savePurchase,
   voidPurchase,
   deletePurchase,
+  restorePurchase,
+  permanentlyDeletePurchase,
   publicPurchase,
   visiblePurchase,
   updatePurchase,
@@ -12,7 +14,7 @@ import { Purchase, Media } from '../models/index.js';
 import { csvCell } from '../validators/domain.js';
 import { HttpError, audit } from '../middlewares/security.js';
 import { buildQuery } from '../services/query.js';
-import { saveMedia, readMedia } from '../services/media.js';
+import { saveMedia, readMedia, purgeRecordMedia } from '../services/media.js';
 
 export const postMedia = async (req, res) => {
   const d = z
@@ -31,14 +33,15 @@ export const getMediaId = async (req, res) => {
   if (!Types.ObjectId.isValid(String(req.params.id))) throw new HttpError(404, 'Image not found');
   const m = await Media.findById(req.params.id);
   if (!m) throw new HttpError(404, 'Image not found');
-  const ownedRecord =
-    m.recordId &&
-    (await Purchase.exists({
-      _id: m.recordId,
-      ...visiblePurchase,
-      ...(req.user.role === 'cashier' ? { createdBy: req.user._id } : {}),
-    }));
-  if (String(m.createdBy) !== String(req.user._id) && !ownedRecord)
+  const linkedRecord = m.recordId
+    ? await Purchase.exists({
+        _id: m.recordId,
+        deleted: { $ne: true },
+        ...(req.user.role === 'cashier' ? { createdBy: req.user._id } : {}),
+      })
+    : null;
+  const isUploaderOfUnclaimedMedia = !m.recordId && String(m.createdBy) === String(req.user._id);
+  if (!linkedRecord && !isUploaderOfUnclaimedMedia)
     throw new HttpError(404, 'Image not found');
   res
     .type(m.mime)
@@ -134,6 +137,27 @@ export const patchRecordsId = async (req, res) => {
   res.json(await updatePurchase(req.params.id, req.body, req));
 };
 
+export const getRecordsTrash = async (_req, res) => {
+  const filter = { state: { $nin: ['pending', 'failed'] }, deleted: true };
+  const [items, count] = await Promise.all([
+    Purchase.find(filter)
+      .select(
+        'reference purchasedAt customer.name customer.cnic customer.city grams totalPaisa deleteReason deletedAt deletedBy createdByName createdByRole',
+      )
+      .populate('deletedBy', 'name role')
+      .sort({ deletedAt: -1, _id: -1 })
+      .limit(500)
+      .lean()
+      .maxTimeMS(10000),
+    Purchase.countDocuments(filter).maxTimeMS(5000),
+  ]);
+  res.json({
+    items,
+    count,
+    truncated: count > items.length,
+  });
+};
+
 export const getRecordsId = async (req, res) => {
   if (!Types.ObjectId.isValid(String(req.params.id))) throw new HttpError(404, 'Record not found');
   const r = await Purchase.findOne({
@@ -170,6 +194,26 @@ export const postRecordsIdDelete = async (req, res) => {
     .parse(req.body);
   if (!Types.ObjectId.isValid(String(req.params.id))) throw new HttpError(404, 'Record not found');
   res.json(await deletePurchase(req.params.id, reason, req));
+};
+
+export const postRecordsIdRestore = async (req, res) => {
+  if (!Types.ObjectId.isValid(String(req.params.id))) throw new HttpError(404, 'Record not found');
+  res.json(await restorePurchase(req.params.id, req));
+};
+
+export const postRecordsIdPermanentDelete = async (req, res) => {
+  z.object({ confirmation: z.literal('DELETE') }).strict().parse(req.body);
+  if (!Types.ObjectId.isValid(String(req.params.id))) throw new HttpError(404, 'Record not found');
+  const removed = await permanentlyDeletePurchase(req.params.id, req);
+  let evidenceRemoved = 0;
+  try {
+    evidenceRemoved = await purgeRecordMedia(req.params.id);
+  } catch (error) {
+    console.error('Permanent record deletion completed, but evidence cleanup is pending.', error?.name || 'Error');
+    res.json({ ...removed, evidenceRemoved, evidenceCleanupPending: true });
+    return;
+  }
+  res.json({ ...removed, evidenceRemoved, evidenceCleanupPending: false });
 };
 
 export const getDashboard = async (req, res) => {

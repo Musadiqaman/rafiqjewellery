@@ -12,6 +12,9 @@ import {
   patchRecordsId,
   postRecordsIdVoid,
   postRecordsIdDelete,
+  getRecordsTrash,
+  postRecordsIdRestore,
+  postRecordsIdPermanentDelete,
   getDashboard,
 } from '../controllers/records.controller.js';
 export const records = Router();
@@ -31,9 +34,12 @@ records.get('/media/:id', allow('receipt'), getMediaId);
 records.get('/records', allow('read'), getRecords);
 records.get('/records/export.csv', allow('export'), getRecordsExportCsv);
 records.get('/records/export.json', allow('export'), getRecordsExportJson);
+records.get('/records/trash', allow('delete'), getRecordsTrash);
 records.get('/records/:id', allow('receipt'), getRecordsId);
 records.post('/records', allow('create'), rateLimit('record-create', 60, 60000), postRecords);
 records.patch('/records/:id', allow('edit'), patchRecordsId);
 records.post('/records/:id/void', allow('void'), postRecordsIdVoid);
 records.post('/records/:id/delete', allow('delete'), postRecordsIdDelete);
+records.post('/records/:id/restore', allow('delete'), postRecordsIdRestore);
+records.post('/records/:id/permanent-delete', allow('delete'), postRecordsIdPermanentDelete);
 records.get('/dashboard', allow('read'), getDashboard);
