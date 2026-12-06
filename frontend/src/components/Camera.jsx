@@ -1,570 +1,156 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  ArrowLeft,
+  AlertCircle,
   Camera as CameraIcon,
   Check,
   Flashlight,
-  Fingerprint,
   RotateCcw,
   Sun,
 } from 'lucide-react';
 import { Modal, Notice, Spinner } from './ui';
+import {
+  bestCameraFrame, changePolarity, checkLiveFrame, finishImpression, fromCloseUp,
+} from '../lib/fingerprintCapture.js';
 
-const ANALYSIS_WIDTH = 280;
-const STABLE_FRAME_COUNT = 7;
-const FRAME_INTERVAL_MS = 200;
-const MAX_CAPTURE_WIDTH = 1200;
+const hints = {
+  align: 'Centre the finger pad inside the oval and hold still.',
+  framing: 'Place the thumb against a plain background so its edges are visible.',
+  closeUp: 'Ridges visible in this close-up. Move back a little for the whole pad.',
+  ready: 'Ridge lines are visible. Hold still and take the photo.',
+  limited: 'Some ridge lines are visible. Tap to capture and review.',
+  partial: 'Only a small patch has visible lines. Centre the pad, keep it flat and hold still.',
+  resolution: 'This frame has too few pixels. Take a close-up with the phone camera below.',
+  dark: 'The centre is too dark to see lines. Add soft light from one side.',
+  glare: 'The centre is washed out. Tilt the light or the thumb until fine lines are visible.',
+  detail: 'Hold still and tap to capture. You can inspect the photo afterwards.',
+};
 
-function getThumbCrop(videoWidth, videoHeight) {
-  // The preview uses object-fit: cover in a portrait stage. Match the same
-  // visible centre area, then keep a tight crop around the thumb pad.
-  const stageRatio = 0.87;
-  const videoRatio = videoWidth / videoHeight;
-  const visibleWidth = videoRatio > stageRatio ? videoHeight * stageRatio : videoWidth;
-  const visibleHeight = videoRatio > stageRatio ? videoHeight : videoWidth / stageRatio;
-  // Tight central capture window: the thumb pad must fill the guide, not the whole face or hand.
-  const width = visibleWidth * 0.48;
-  const height = visibleHeight * 0.36;
-  return {
-    x: (videoWidth - width) / 2,
-    y: (videoHeight - height) / 2,
-    width,
-    height,
-  };
-}
-
-function drawThumbCrop(videoElement, canvas, requestedWidth = ANALYSIS_WIDTH) {
-  if (!videoElement?.videoWidth || !videoElement?.videoHeight) return false;
-
-  const crop = getThumbCrop(videoElement.videoWidth, videoElement.videoHeight);
-  const outputLimit = requestedWidth || MAX_CAPTURE_WIDTH;
-  const scale = Math.min(1, outputLimit / crop.width);
-  canvas.width = Math.max(1, Math.round(crop.width * scale));
-  canvas.height = Math.max(1, Math.round(crop.height * scale));
-
-  const context = canvas.getContext('2d', { willReadFrequently: true });
-  if (!context) return false;
-  context.drawImage(
-    videoElement,
-    crop.x,
-    crop.y,
-    crop.width,
-    crop.height,
-    0,
-    0,
-    canvas.width,
-    canvas.height,
-  );
-  return true;
-}
-
-function isSkinPixel(red, green, blue) {
-  const luminance = 0.299 * red + 0.587 * green + 0.114 * blue;
-  if (luminance < 28 || luminance > 248) return false;
-
-  const cb = 128 - 0.168736 * red - 0.331264 * green + 0.5 * blue;
-  const cr = 128 + 0.5 * red - 0.418688 * green - 0.081312 * blue;
-  const yCbCrMatch = cb >= 62 && cb <= 155 && cr >= 116 && cr <= 190;
-
-  const maximum = Math.max(red, green, blue);
-  const minimum = Math.min(red, green, blue);
-  const rgbMatch =
-    red >= green * 0.88 &&
-    red >= blue * 0.88 &&
-    maximum - minimum >= 6 &&
-    red >= 42;
-
-  return yCbCrMatch || rgbMatch;
-}
-
-function fingerprintTextureScore(gray, skinMask, width, height) {
-  const columns = 4;
-  const rows = 4;
-  let tested = 0;
-  let passing = 0;
-
-  for (let row = 0; row < rows; row += 1) {
-    for (let column = 0; column < columns; column += 1) {
-      const left = Math.floor((column * width) / columns);
-      const right = Math.floor(((column + 1) * width) / columns);
-      const top = Math.floor((row * height) / rows);
-      const bottom = Math.floor(((row + 1) * height) / rows);
-      let skin = 0;
-      let edges = 0;
-      let jxx = 0;
-      let jyy = 0;
-      let jxy = 0;
-      let samples = 0;
-
-      for (let y = Math.max(1, top + 2); y < Math.min(height - 1, bottom - 2); y += 1) {
-        for (let x = Math.max(1, left + 2); x < Math.min(width - 1, right - 2); x += 1) {
-          const index = y * width + x;
-          if (!skinMask[index]) continue;
-          skin += 1;
-          const gx = gray[index + 1] - gray[index - 1];
-          const gy = gray[index + width] - gray[index - width];
-          const magnitude = Math.abs(gx) + Math.abs(gy);
-          if (magnitude > 22) edges += 1;
-          jxx += gx * gx;
-          jyy += gy * gy;
-          jxy += gx * gy;
-          samples += 1;
-        }
-      }
-
-      const patchArea = Math.max(1, (right - left - 4) * (bottom - top - 4));
-      if (samples / patchArea < 0.16 || samples < 35) continue;
-      tested += 1;
-      const energy = jxx + jyy;
-      const coherence =
-        energy > 0
-          ? Math.sqrt((jxx - jyy) ** 2 + 4 * jxy ** 2) / energy
-          : 0;
-      const edgeDensity = edges / samples;
-      const averageEnergy = energy / samples;
-      if (coherence >= 0.56 && edgeDensity >= 0.13 && averageEnergy >= 220) passing += 1;
-    }
-  }
-
-  const score = tested ? passing / tested : 0;
-  return { score, tested, passing, okay: tested >= 8 && passing >= 7 && score >= 0.48 };
-}
-
-function hasFaceLikeFeatures(gray, width, height, meanBrightness) {
-  // Lightweight fallback for browsers without the FaceDetector API. A face
-  // commonly has a paired eye/brow pattern; fingerprint ridges are distributed
-  // across the thumb pad and do not form this isolated symmetric pair.
-  const darkThreshold = Math.max(28, meanBrightness - 52);
-  const fraction = (left, right, top, bottom) => {
-    const x0 = Math.max(0, Math.floor(width * left));
-    const x1 = Math.min(width, Math.ceil(width * right));
-    const y0 = Math.max(0, Math.floor(height * top));
-    const y1 = Math.min(height, Math.ceil(height * bottom));
-    let dark = 0;
-    let count = 0;
-    for (let y = y0; y < y1; y += 2) {
-      for (let x = x0; x < x1; x += 2) {
-        count += 1;
-        if (gray[y * width + x] < darkThreshold) dark += 1;
-      }
-    }
-    return dark / Math.max(1, count);
-  };
-
-  for (const [top, bottom] of [[0.24, 0.48], [0.32, 0.58], [0.40, 0.66]]) {
-    const leftEye = fraction(0.16, 0.43, top, bottom);
-    const rightEye = fraction(0.57, 0.84, top, bottom);
-    const centre = fraction(0.43, 0.57, top, bottom);
-    const ratio = Math.min(leftEye, rightEye) / Math.max(leftEye, rightEye, 0.001);
-    if (
-      leftEye >= 0.16 &&
-      rightEye >= 0.16 &&
-      ratio >= 0.48 &&
-      centre <= Math.min(leftEye, rightEye) * 0.88
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function analyseFingerprint(canvas, previousFrame) {
-  const context = canvas.getContext('2d', { willReadFrequently: true });
-  const { width, height } = canvas;
-  const pixels = context.getImageData(0, 0, width, height).data;
-  const gray = new Float32Array(width * height);
-  const skinMask = new Uint8Array(width * height);
-
-  let skinPixels = 0;
-  let centreSkinPixels = 0;
-  let centrePixelCount = 0;
-  let brightnessSum = 0;
-  let brightnessSquaredSum = 0;
-
-  const centreLeft = Math.floor(width * 0.14);
-  const centreRight = Math.ceil(width * 0.86);
-  const centreTop = Math.floor(height * 0.08);
-  const centreBottom = Math.ceil(height * 0.92);
-
-  for (let y = 0; y < height; y += 1) {
-    for (let x = 0; x < width; x += 1) {
-      const pixelIndex = y * width + x;
-      const dataIndex = pixelIndex * 4;
-      const red = pixels[dataIndex];
-      const green = pixels[dataIndex + 1];
-      const blue = pixels[dataIndex + 2];
-      const value = 0.299 * red + 0.587 * green + 0.114 * blue;
-      gray[pixelIndex] = value;
-
-      const skin = isSkinPixel(red, green, blue);
-      if (skin) {
-        skinMask[pixelIndex] = 1;
-        skinPixels += 1;
-        brightnessSum += value;
-        brightnessSquaredSum += value * value;
-        if (
-          x >= centreLeft &&
-          x < centreRight &&
-          y >= centreTop &&
-          y < centreBottom
-        ) {
-          centreSkinPixels += 1;
-        }
-      }
-
-      if (
-        x >= centreLeft &&
-        x < centreRight &&
-        y >= centreTop &&
-        y < centreBottom
-      ) {
-        centrePixelCount += 1;
-      }
-    }
-  }
-
-  const totalPixels = Math.max(1, width * height);
-  const skinCoverage = skinPixels / totalPixels;
-  const centreCoverage = centreSkinPixels / Math.max(1, centrePixelCount);
-  const meanBrightness = brightnessSum / Math.max(1, skinPixels);
-  const brightnessVariance = Math.max(
-    0,
-    brightnessSquaredSum / Math.max(1, skinPixels) - meanBrightness * meanBrightness,
-  );
-  const contrast = Math.sqrt(brightnessVariance);
-  const faceLike = skinPixels > totalPixels * 0.12
-    ? hasFaceLikeFeatures(gray, width, height, meanBrightness)
-    : false;
-
-  let laplacianSum = 0;
-  let laplacianSquaredSum = 0;
-  let edgePixels = 0;
-  let sampledPixels = 0;
-
-  for (let y = 1; y < height - 1; y += 1) {
-    for (let x = 1; x < width - 1; x += 1) {
-      const index = y * width + x;
-      if (!skinMask[index]) continue;
-
-      const centre = gray[index];
-      const laplacian =
-        gray[index - 1] +
-        gray[index + 1] +
-        gray[index - width] +
-        gray[index + width] -
-        4 * centre;
-      laplacianSum += laplacian;
-      laplacianSquaredSum += laplacian * laplacian;
-
-      const horizontal = Math.abs(gray[index + 1] - gray[index - 1]);
-      const vertical = Math.abs(gray[index + width] - gray[index - width]);
-      if (horizontal + vertical > 22) edgePixels += 1;
-      sampledPixels += 1;
-    }
-  }
-
-  const laplacianMean = laplacianSum / Math.max(1, sampledPixels);
-  const sharpness = Math.max(
-    0,
-    laplacianSquaredSum / Math.max(1, sampledPixels) - laplacianMean * laplacianMean,
-  );
-  const edgeDensity = edgePixels / Math.max(1, sampledPixels);
-
-  let motion = Infinity;
-  if (previousFrame && previousFrame.length === gray.length) {
-    let difference = 0;
-    let compared = 0;
-    for (let index = 0; index < gray.length; index += 2) {
-      if (!skinMask[index]) continue;
-      difference += Math.abs(gray[index] - previousFrame[index]);
-      compared += 1;
-    }
-    motion = compared ? difference / compared : Infinity;
-  }
-
-  const fingerPresent = skinCoverage >= 0.12 && skinCoverage <= 0.92 && centreCoverage >= 0.20;
-  const lightingOkay = meanBrightness >= 38 && meanBrightness <= 235;
-  const contrastOkay = contrast >= 7.5;
-  const ridgeTexture = fingerprintTextureScore(gray, skinMask, width, height);
-  const ridgeDetailOkay = sharpness >= 10 && edgeDensity >= 0.04 && ridgeTexture.okay;
-  const steady = motion <= 8.5;
-  const qualityOkay =
-    fingerPresent && !faceLike && lightingOkay && contrastOkay && ridgeDetailOkay && steady;
-
-  let message = 'Place only the thumb pad inside the oval. Keep your face away.';
-  if (faceLike) {
-    message = 'Face-like image detected, not a fingerprint. Move your face away and place only the thumb pad close to the lens.';
-  } else if (fingerPresent && !lightingOkay) {
-    message = meanBrightness < 38
-      ? 'Too dark. Turn on the light or use the camera light.'
-      : 'Too bright. Move away from direct light.';
-  } else if (fingerPresent && !ridgeDetailOkay) {
-    message = 'No clear fingerprint ridges detected. Keep only the thumb pad inside the oval and move it closer to the camera.';
-  } else if (fingerPresent && !contrastOkay) {
-    message = 'Fingerprint lines are faint. Use even light and adjust your thumb.';
-  } else if (fingerPresent && !steady) {
-    message = 'Lines detected. Hold your thumb flat and completely still.';
-  } else if (qualityOkay) {
-    message = 'Clear fingerprint detail detected. Hold still while the photo is taken.';
-  }
-
-  return {
-    gray,
-    fingerPresent,
-    faceLike,
-    lightingOkay,
-    contrastOkay,
-    ridgeDetailOkay,
-    steady,
-    qualityOkay,
-    sharpness,
-    edgeDensity,
-    ridgeTextureScore: ridgeTexture.score,
-    skinCoverage,
-    message,
-  };
-}
-
-function findLargestSkinRegion(imageData) {
-  const { width, height, data } = imageData;
-  const total = width * height;
-  const skin = new Uint8Array(total);
-  const visited = new Uint8Array(total);
-  const queue = new Int32Array(total);
-  const largest = new Uint8Array(total);
-  let skinPixels = 0;
-
-  for (let pixel = 0, index = 0; pixel < total; pixel += 1, index += 4) {
-    if (isSkinPixel(data[index], data[index + 1], data[index + 2])) {
-      skin[pixel] = 1;
-      skinPixels += 1;
-    }
-  }
-
-  let largestCount = 0;
-  let bounds = { left: width, right: -1, top: height, bottom: -1 };
-  for (let seed = 0; seed < total; seed += 1) {
-    if (!skin[seed] || visited[seed]) continue;
-    let head = 0;
-    let tail = 0;
-    queue[tail++] = seed;
-    visited[seed] = 1;
-    let left = width;
-    let right = -1;
-    let top = height;
-    let bottom = -1;
-
-    while (head < tail) {
-      const pixel = queue[head++];
-      const x = pixel % width;
-      const y = Math.floor(pixel / width);
-      if (x < left) left = x;
-      if (x > right) right = x;
-      if (y < top) top = y;
-      if (y > bottom) bottom = y;
-
-      for (let dy = -1; dy <= 1; dy += 1) {
-        for (let dx = -1; dx <= 1; dx += 1) {
-          if (!dx && !dy) continue;
-          const nx = x + dx;
-          const ny = y + dy;
-          if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
-          const next = ny * width + nx;
-          if (skin[next] && !visited[next]) {
-            visited[next] = 1;
-            queue[tail++] = next;
-          }
-        }
-      }
-    }
-
-    if (tail > largestCount) {
-      largest.fill(0);
-      for (let index = 0; index < tail; index += 1) largest[queue[index]] = 1;
-      largestCount = tail;
-      bounds = { left, right, top, bottom };
-    }
-  }
-
-  return {
-    mask: largest,
-    count: largestCount,
-    skinPixels,
-    bounds,
-    coverage: largestCount / Math.max(1, total),
-  };
-}
-
-function findThumbBounds(imageData) {
-  const { width, height } = imageData;
-  const region = findLargestSkinRegion(imageData);
-  if (
-    region.count < width * height * 0.08 ||
-    region.bounds.right <= region.bounds.left ||
-    region.bounds.bottom <= region.bounds.top
-  ) {
-    return { x: 0, y: 0, width, height };
-  }
-
-  const { left, right, top, bottom } = region.bounds;
-  const marginX = Math.round((right - left) * 0.10);
-  const marginY = Math.round((bottom - top) * 0.08);
-  const x = Math.max(0, left - marginX);
-  const y = Math.max(0, top - marginY);
-  const farX = Math.min(width - 1, right + marginX);
-  const farY = Math.min(height - 1, bottom + marginY);
-  return {
-    x,
-    y,
-    width: Math.max(1, farX - x + 1),
-    height: Math.max(1, farY - y + 1),
-  };
-}
-
-function processThumbImage(sourceCanvas) {
-  const sourceContext = sourceCanvas.getContext('2d', { willReadFrequently: true });
-  if (!sourceContext) throw new Error('Could not read the camera image.');
-  const sourceImage = sourceContext.getImageData(0, 0, sourceCanvas.width, sourceCanvas.height);
-  const bounds = findThumbBounds(sourceImage);
-  const croppedImage = sourceContext.getImageData(bounds.x, bounds.y, bounds.width, bounds.height);
-  const { width, height, data } = croppedImage;
-  const pixelCount = width * height;
-  const gray = new Uint8Array(pixelCount);
-  const histogram = new Uint32Array(256);
-  const region = findLargestSkinRegion(croppedImage);
-  const skinMask = region.mask;
-  const skinCount = region.count;
-
-  for (let pixel = 0, dataIndex = 0; pixel < pixelCount; pixel += 1, dataIndex += 4) {
-    gray[pixel] = Math.round(
-      0.299 * data[dataIndex] + 0.587 * data[dataIndex + 1] + 0.114 * data[dataIndex + 2],
-    );
-    if (skinMask[pixel]) histogram[gray[pixel]] += 1;
-  }
-
-  if (skinCount < pixelCount * 0.08) {
-    throw new Error('No clear thumb area was found. Place the thumb pad inside the guide and try again.');
-  }
-
-  // Calculate contrast from thumb-skin pixels only. Background texture and
-  // webcam noise are rendered white instead of becoming black speckles.
-  const lowTarget = Math.floor(skinCount * 0.04);
-  const highTarget = Math.floor(skinCount * 0.96);
-  let cumulative = 0;
-  let low = 0;
-  let high = 255;
-  for (let value = 0; value < 256; value += 1) {
-    cumulative += histogram[value];
-    if (cumulative >= lowTarget) {
-      low = value;
-      break;
-    }
-  }
-  cumulative = 0;
-  for (let value = 0; value < 256; value += 1) {
-    cumulative += histogram[value];
-    if (cumulative >= highTarget) {
-      high = value;
-      break;
-    }
-  }
-
-  const range = Math.max(38, high - low);
-  const outputCanvas = document.createElement('canvas');
-  outputCanvas.width = width;
-  outputCanvas.height = height;
-  const outputContext = outputCanvas.getContext('2d', { willReadFrequently: true });
-  if (!outputContext) throw new Error('Could not enhance the camera image.');
-  const output = outputContext.createImageData(width, height);
-
-  for (let pixel = 0; pixel < pixelCount; pixel += 1) {
-    const index = pixel * 4;
-    if (!skinMask[pixel]) {
-      output.data[index] = 250;
-      output.data[index + 1] = 250;
-      output.data[index + 2] = 250;
-      output.data[index + 3] = 255;
-      continue;
-    }
-    const value = Math.max(24, Math.min(238, Math.round(32 + ((gray[pixel] - low) * 196) / range)));
-    output.data[index] = value;
-    output.data[index + 1] = value;
-    output.data[index + 2] = value;
-    output.data[index + 3] = 255;
-  }
-  outputContext.putImageData(output, 0, 0);
-  return output;
-}
-
-function imageDataToBlob(imageData, inverted = false) {
+function waitForVideoMetadata(videoElement, timeoutMs = 8000) {
+  if (videoElement?.videoWidth && videoElement?.videoHeight) return Promise.resolve();
   return new Promise((resolve, reject) => {
-    const canvas = document.createElement('canvas');
-    canvas.width = imageData.width;
-    canvas.height = imageData.height;
-    const context = canvas.getContext('2d');
-    if (!context) {
-      reject(new Error('Could not prepare the fingerprint image.'));
-      return;
-    }
-
-    const output = context.createImageData(imageData.width, imageData.height);
-    output.data.set(imageData.data);
-    if (inverted) {
-      for (let index = 0; index < output.data.length; index += 4) {
-        const value = 255 - output.data[index];
-        output.data[index] = value;
-        output.data[index + 1] = value;
-        output.data[index + 2] = value;
-      }
-    }
-    context.putImageData(output, 0, 0);
-    canvas.toBlob(
-      (blob) => (blob ? resolve(blob) : reject(new Error('Could not create the image file.'))),
-      'image/jpeg',
-      0.98,
-    );
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      videoElement.removeEventListener('loadedmetadata', onLoaded);
+      videoElement.removeEventListener('error', onError);
+    };
+    const onLoaded = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = () => {
+      cleanup();
+      reject(new Error('The camera preview could not be loaded. Please close other camera apps and try again.'));
+    };
+    const timer = window.setTimeout(() => {
+      cleanup();
+      reject(new Error('The camera preview is taking too long. Please close other camera apps and try again.'));
+    }, timeoutMs);
+    videoElement.addEventListener('loadedmetadata', onLoaded, { once: true });
+    videoElement.addEventListener('error', onError, { once: true });
   });
+}
+
+function getCameraErrorMessage(error) {
+  if (error?.name === 'NotAllowedError' || error?.name === 'SecurityError') {
+    return 'Camera permission is blocked. Allow camera access for this website in your browser settings, then reopen the thumb camera.';
+  }
+  if (error?.name === 'NotFoundError' || error?.name === 'DevicesNotFoundError') {
+    return 'No camera was found on this device.';
+  }
+  if (error?.name === 'NotReadableError' || error?.name === 'TrackStartError') {
+    return 'The camera is being used by another app. Close other camera apps and try again.';
+  }
+  return error?.message || 'Camera unavailable. Allow camera access and try again.';
 }
 
 export function Camera({ kind, onCapture, onClose }) {
   const video = useRef(null);
+  const oval = useRef(null);
+  const nativeInput = useRef(null);
   const stream = useRef(null);
   const capturing = useRef(false);
-  const previousFrame = useRef(null);
-  const stableFrames = useRef(0);
-  const processedImage = useRef(null);
-  const captureFunction = useRef(null);
+  const review = useRef(null);
+  const mounted = useRef(false);
+  const operation = useRef(0);
+  const previewUrl = useRef('');
 
   const [ready, setReady] = useState(false);
   const [error, setError] = useState('');
   const [blob, setBlob] = useState(null);
   const [url, setUrl] = useState('');
-  const [progress, setProgress] = useState(0);
   const [status, setStatus] = useState('Opening camera...');
   const [torch, setTorch] = useState(false);
   const [torchAvailable, setTorchAvailable] = useState(false);
   const [processing, setProcessing] = useState(false);
   const [inverted, setInverted] = useState(false);
-
+  const [showOriginal, setShowOriginal] = useState(false);
+  const [liveHint, setLiveHint] = useState('align');
+  const [retryReason, setRetryReason] = useState('');
+  const [lightingHint, setLightingHint] = useState('');
+  const [live, setLive] = useState(true);
+  const [cameraCycle, setCameraCycle] = useState(0);
   const isThumb = kind !== 'photo';
 
   useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      operation.current++;
+      if (previewUrl.current) URL.revokeObjectURL(previewUrl.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!live) return;
+    let cameraStream;
     let cancelled = false;
 
     async function startCamera() {
+      setReady(false);
+      setError('');
+      setStatus('Opening camera...');
+      setTorch(false);
       try {
         if (!navigator.mediaDevices?.getUserMedia) {
           throw new Error('Camera access requires HTTPS or localhost.');
         }
 
-        const cameraStream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: 'environment' },
-            width: { ideal: 1920 },
-            height: { ideal: 1080 },
-            frameRate: { ideal: 30, max: 30 },
-          },
-          audio: false,
-        });
+        try {
+          cameraStream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: 'environment' },
+              width: { ideal: isThumb ? 3840 : 1920 },
+              height: { ideal: isThumb ? 2160 : 1080 },
+              frameRate: { ideal: 30, max: 30 },
+            },
+            audio: false,
+          });
+        } catch (preferredError) {
+          if (
+            preferredError?.name === 'NotAllowedError' ||
+            preferredError?.name === 'SecurityError'
+          ) {
+            throw preferredError;
+          }
+          try {
+            cameraStream = await navigator.mediaDevices.getUserMedia({
+              video: { facingMode: { ideal: 'environment' } },
+              audio: false,
+            });
+          } catch (fallbackError) {
+            if (
+              fallbackError?.name === 'NotAllowedError' ||
+              fallbackError?.name === 'SecurityError'
+            ) {
+              throw fallbackError;
+            }
+            cameraStream = await navigator.mediaDevices.getUserMedia({
+              video: true,
+              audio: false,
+            });
+          }
+        }
 
         if (cancelled) {
           cameraStream.getTracks().forEach((track) => track.stop());
@@ -576,36 +162,43 @@ export function Camera({ kind, onCapture, onClose }) {
         const capabilities = track?.getCapabilities?.();
         setTorchAvailable(Boolean(capabilities?.torch));
 
-        const cameraEnhancements = [];
+        const enhancements = [];
         if (capabilities?.focusMode?.includes?.('continuous')) {
-          cameraEnhancements.push({ focusMode: 'continuous' });
+          enhancements.push({ focusMode: 'continuous' });
         }
         if (capabilities?.exposureMode?.includes?.('continuous')) {
-          cameraEnhancements.push({ exposureMode: 'continuous' });
+          enhancements.push({ exposureMode: 'continuous' });
         }
         if (capabilities?.whiteBalanceMode?.includes?.('continuous')) {
-          cameraEnhancements.push({ whiteBalanceMode: 'continuous' });
+          enhancements.push({ whiteBalanceMode: 'continuous' });
         }
-        if (capabilities?.zoom?.max > 1) {
-          cameraEnhancements.push({
-            zoom: Math.min(capabilities.zoom.max, Math.max(capabilities.zoom.min || 1, 1.35)),
+        if (!isThumb && capabilities?.zoom?.max > 1) {
+          enhancements.push({
+            zoom: Math.min(capabilities.zoom.max, Math.max(capabilities.zoom.min || 1, 1.15)),
           });
         }
-        if (cameraEnhancements.length) {
-          await track.applyConstraints({ advanced: cameraEnhancements }).catch(() => {});
+        if (enhancements.length) {
+          await track.applyConstraints({ advanced: enhancements }).catch(() => {});
         }
 
-        if (!video.current) throw new Error('Camera preview could not be started.');
-        video.current.srcObject = cameraStream;
-        await video.current.play();
+        if (cancelled) return;
+        const element = video.current;
+        if (!element) throw new Error('Camera preview could not be started.');
+        element.srcObject = cameraStream;
+        await element.play();
+        if (cancelled) return;
+        await waitForVideoMetadata(element);
 
         if (!cancelled) {
           setReady(true);
-          setStatus(isThumb ? 'Place only the thumb pad inside the oval. Keep your face away.' : 'Camera ready.');
+          setStatus(isThumb ? 'Camera ready. Centre the print in the oval.' : 'Camera ready.');
         }
       } catch (cameraError) {
+        cameraStream?.getTracks().forEach((track) => track.stop());
+        if (stream.current === cameraStream) stream.current = null;
         if (!cancelled) {
-          setError(cameraError.message || 'Camera unavailable. Allow camera access and try again.');
+          setReady(false);
+          setError(getCameraErrorMessage(cameraError));
         }
       }
     }
@@ -614,362 +207,444 @@ export function Camera({ kind, onCapture, onClose }) {
 
     return () => {
       cancelled = true;
-      stream.current?.getTracks().forEach((track) => track.stop());
-      stream.current = null;
+      cameraStream?.getTracks().forEach((track) => track.stop());
+      if (stream.current === cameraStream) stream.current = null;
     };
-  }, [isThumb]);
+  }, [isThumb, live, cameraCycle]);
 
   useEffect(() => {
-    if (!url) return undefined;
-    return () => URL.revokeObjectURL(url);
-  }, [url]);
+    if (!isThumb || !live || !ready || processing || blob) return;
+    function check() {
+      if (capturing.current || document.hidden || !video.current) return;
+      try {
+        const result = checkLiveFrame(video.current, oval.current);
+        if (result) {
+          setLiveHint(result.reason);
+          if (result.ok) setRetryReason('');
+        }
+      } catch {
+        // A camera track can temporarily mute when a phone switches lenses.
+      }
+    }
+    const timer = window.setInterval(check, 1200);
+    return () => window.clearInterval(timer);
+  }, [isThumb, live, ready, processing, blob]);
 
-  function drawFullResolutionFrame(canvas) {
-    const currentVideo = video.current;
-    if (!currentVideo?.videoWidth || !currentVideo?.videoHeight) return false;
-
-    if (isThumb) return drawThumbCrop(currentVideo, canvas, MAX_CAPTURE_WIDTH);
-
-    canvas.width = currentVideo.videoWidth;
-    canvas.height = currentVideo.videoHeight;
-    const context = canvas.getContext('2d');
-    if (!context) return false;
-    context.drawImage(currentVideo, 0, 0, canvas.width, canvas.height);
-    return true;
+  function showBlob(next) {
+    const nextUrl = next ? URL.createObjectURL(next) : '';
+    if (previewUrl.current) URL.revokeObjectURL(previewUrl.current);
+    previewUrl.current = nextUrl;
+    setUrl(nextUrl);
+    setBlob(next);
   }
 
-  async function createThumbPreview() {
-    if (capturing.current || !ready) return;
+  function stopLive() {
+    stream.current?.getTracks().forEach((track) => track.stop());
+    stream.current = null;
+    if (video.current) video.current.srcObject = null;
+    setLive(false);
+    setReady(false);
+    setTorch(false);
+  }
+
+  async function captureThumb(file = null) {
+    if (capturing.current || (!file && (!ready || !video.current))) return;
+    const id = ++operation.current;
+    const current = () => mounted.current && operation.current === id;
     capturing.current = true;
     setProcessing(true);
-    setStatus('Taking the photo and enhancing fingerprint lines...');
-
+    setError('');
+    setRetryReason('');
+    setLightingHint('');
     try {
-      const canvas = document.createElement('canvas');
-      if (!drawFullResolutionFrame(canvas)) {
-        throw new Error('Camera is not ready. Please try again.');
+      const frame = file ? await fromCloseUp(file) : await bestCameraFrame(
+        video.current, oval.current, stream.current?.getVideoTracks()[0], current,
+      );
+      if (!current() || !frame) return;
+      const result = await finishImpression(frame);
+      if (!current()) return;
+      if (!result.blob && !result.original) {
+        setRetryReason(result.quality.reason);
+        return;
       }
-
-      const imageData = processThumbImage(canvas);
-      processedImage.current = imageData;
-      const capturedBlob = await imageDataToBlob(imageData, false);
-      const nextUrl = URL.createObjectURL(capturedBlob);
-      setBlob(capturedBlob);
-      setUrl(nextUrl);
+      review.current = result;
       setInverted(false);
-      setProgress(1);
-      setStatus('Scan complete. Check the fingerprint lines before using it.');
-    } catch (captureError) {
-      setError(captureError.message || 'Fingerprint image could not be processed. Try again.');
+      setShowOriginal(!result.blob);
+      stopLive();
+      showBlob(result.blob || result.original);
+      setStatus('Review the captured thumb image.');
+    } catch (e) {
+      if (current()) setError(e.message || 'Could not process this fingerprint photo.');
     } finally {
-      capturing.current = false;
-      setProcessing(false);
+      if (current()) {
+        capturing.current = false;
+        setProcessing(false);
+      }
     }
+  }
+
+  function openPhoneCamera() {
+    if (capturing.current || !nativeInput.current) return;
+    stopLive();
+    setError('');
+    setRetryReason('');
+    setLiveHint('align');
+    nativeInput.current.value = '';
+    nativeInput.current.click();
   }
 
   function capturePhoto() {
-    if (capturing.current || !ready) return;
+    const element = video.current;
+    if (capturing.current || !ready || !element?.videoWidth || !element?.videoHeight) return;
     capturing.current = true;
     setProcessing(true);
     setStatus('Preparing image...');
-
     const canvas = document.createElement('canvas');
-    if (!drawFullResolutionFrame(canvas)) {
+    canvas.width = element.videoWidth;
+    canvas.height = element.videoHeight;
+    canvas.getContext('2d').drawImage(element, 0, 0);
+    canvas.toBlob((capturedBlob) => {
+      if (!mounted.current) return;
       capturing.current = false;
       setProcessing(false);
-      setError('Camera is not ready. Please try again.');
-      return;
-    }
-
-    canvas.toBlob(
-      (capturedBlob) => {
-        capturing.current = false;
-        setProcessing(false);
-        if (!capturedBlob) {
-          setError('The camera could not create an image. Please try again.');
-          return;
-        }
-        setBlob(capturedBlob);
-        setUrl(URL.createObjectURL(capturedBlob));
-        setProgress(1);
-        setStatus('Image captured.');
-      },
-      'image/jpeg',
-      0.96,
-    );
+      if (!capturedBlob) {
+        setError('The camera could not create an image. Please try again.');
+        return;
+      }
+      stopLive();
+      showBlob(capturedBlob);
+      setStatus('Image captured.');
+    }, 'image/jpeg', 0.96);
   }
 
-  captureFunction.current = isThumb ? createThumbPreview : capturePhoto;
-
-  useEffect(() => {
-    if (!ready || !isThumb || blob || error) return undefined;
-
-    const analysisCanvas = document.createElement('canvas');
-    let stopped = false;
-    let checking = false;
-    let faceDetector = null;
+  async function swapPolarity() {
+    if (capturing.current || !review.current?.impression || showOriginal) return;
+    const id = ++operation.current;
+    capturing.current = true;
+    setProcessing(true);
     try {
-      if (typeof window.FaceDetector === 'function') {
-        faceDetector = new window.FaceDetector({ fastMode: true, maxDetectedFaces: 1 });
+      const next = await changePolarity(review.current.impression, !inverted);
+      if (!mounted.current || id !== operation.current) return;
+      review.current.blob = next;
+      showBlob(next);
+      setInverted(!inverted);
+    } catch (e) {
+      if (mounted.current && id === operation.current) setError(e.message);
+    } finally {
+      if (mounted.current && id === operation.current) {
+        capturing.current = false;
+        setProcessing(false);
       }
-    } catch {
-      faceDetector = null;
     }
+  }
 
-    const timer = window.setInterval(async () => {
-      if (stopped || capturing.current || checking) return;
-      checking = true;
-      try {
-        if (!drawThumbCrop(video.current, analysisCanvas, ANALYSIS_WIDTH)) return;
-
-        if (faceDetector) {
-          try {
-            const faces = await faceDetector.detect(analysisCanvas);
-            if (faces.length) {
-              stableFrames.current = 0;
-              setProgress(0);
-              setStatus('Face detected. Move your face away and place only the thumb pad inside the oval.');
-              return;
-            }
-          } catch {
-            faceDetector = null;
-          }
-        }
-
-        const result = analyseFingerprint(analysisCanvas, previousFrame.current);
-        previousFrame.current = result.gray;
-
-        if (result.faceLike) {
-          stableFrames.current = 0;
-          setProgress(0);
-          setStatus('Face-like image detected. Only the thumb pad should be inside the guide.');
-          return;
-        }
-
-        if (!result.qualityOkay) {
-          stableFrames.current = 0;
-          setProgress(0);
-          setStatus(result.message);
-          return;
-        }
-
-        stableFrames.current += 1;
-        const nextProgress = Math.min(stableFrames.current / STABLE_FRAME_COUNT, 1);
-        setProgress(nextProgress);
-        setStatus(result.message);
-
-        if (stableFrames.current >= STABLE_FRAME_COUNT) {
-          stopped = true;
-          window.clearInterval(timer);
-          captureFunction.current?.();
-        }
-      } finally {
-        checking = false;
-      }
-    }, FRAME_INTERVAL_MS);
-
-    return () => {
-      stopped = true;
-      window.clearInterval(timer);
-      previousFrame.current = null;
-      stableFrames.current = 0;
-    };
-  }, [ready, isThumb, blob, error]);
-
-  useEffect(() => {
-    if (!isThumb || !blob || !processedImage.current) return undefined;
-    let cancelled = false;
-
-    imageDataToBlob(processedImage.current, inverted)
-      .then((nextBlob) => {
-        if (cancelled) return;
-        setBlob(nextBlob);
-        setUrl(URL.createObjectURL(nextBlob));
-      })
-      .catch((processingError) => {
-        if (!cancelled) setError(processingError.message || 'Could not update the print image.');
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [inverted]);
+  function switchPhoto() {
+    if (capturing.current || !review.current?.original || !review.current.blob) return;
+    showBlob(showOriginal ? review.current.blob : review.current.original);
+    setShowOriginal(!showOriginal);
+  }
 
   async function toggleLight() {
     try {
       const track = stream.current?.getVideoTracks()[0];
       if (!track || !torchAvailable) {
-        setStatus('This camera has no built-in light. Use a bright, even light source.');
+        setLightingHint('This camera has no built-in light. Use a bright, even light source.');
         return;
       }
       await track.applyConstraints({ advanced: [{ torch: !torch }] });
       setTorch((current) => !current);
+      setLightingHint('');
     } catch {
-      setStatus('Camera light is unavailable. Use a bright, even light source.');
+      setLightingHint('Camera light is unavailable. Use a bright, even light source.');
     }
   }
 
   function retake() {
-    if (url) URL.revokeObjectURL(url);
-    processedImage.current = null;
-    previousFrame.current = null;
-    stableFrames.current = 0;
-    capturing.current = false;
-    setBlob(null);
-    setUrl('');
+    if (capturing.current) return;
+    operation.current++;
+    review.current = null;
+    setShowOriginal(false);
+    showBlob(null);
     setError('');
-    setProgress(0);
+    setRetryReason('');
+    setLightingHint('');
+    setLiveHint('align');
     setInverted(false);
-    setStatus('Place only the thumb pad inside the oval. Keep your face away.');
+    setReady(false);
+    setLive(true);
+    setCameraCycle((cycle) => cycle + 1);
   }
 
   function acceptCapture() {
-    if (!blob) return;
-    const fileName = `${kind}-${Date.now()}.jpg`;
-    onCapture(new File([blob], fileName, { type: 'image/jpeg' }));
+    if (capturing.current || !blob) return;
+    if (isThumb && !(review.current?.impression || (showOriginal && review.current?.canKeepPhoto))) return;
+    const suffix = blob.type === 'image/png' ? 'png' : 'jpg';
+    const fileName = (isThumb && showOriginal ? 'thumb-photo' : kind) + '-' + Date.now() + '.' + suffix;
+    onCapture(new File([blob], fileName, { type: blob.type }), 'camera');
     onClose();
   }
 
-  return (
-    <Modal title={isThumb ? 'Thumb impression' : 'Take photo'} onClose={onClose}>
-      <style>{`
-        .thumb-camera-workflow { display:flex; flex-direction:column; gap:12px; }
-        .thumb-camera-stage { position:relative; width:min(100%, 390px); height:min(56vh, 450px); min-height:300px; margin:0 auto; overflow:hidden; border-radius:13px; background:#05080b; display:grid; place-items:center; }
-        .thumb-camera-stage video { width:100%; height:100%; object-fit:cover; display:block; }
-        .thumb-camera-stage .thumb-live-oval { position:absolute; left:50%; top:50%; width:48%; height:36%; transform:translate(-50%,-50%); border:3px solid #e0b54c; border-radius:50%; box-shadow:0 0 0 999px rgba(0,0,0,.48); pointer-events:none; transition:border-color .18s ease, box-shadow .18s ease; }
-        .thumb-camera-stage .thumb-live-oval.detected { border-color:#66d2a0; }
-        .thumb-camera-stage .thumb-live-oval.ready { border-color:#35d59a; box-shadow:0 0 0 999px rgba(0,0,0,.42), 0 0 18px rgba(53,213,154,.45); }
-        .thumb-camera-stage .thumb-live-message { position:absolute; top:18px; left:50%; transform:translateX(-50%); width:max-content; max-width:90%; padding:9px 14px; border-radius:22px; background:rgba(0,0,0,.68); color:#f3c65c; font-size:12px; text-align:center; pointer-events:none; }
-        .thumb-camera-stage .thumb-live-message.detected { color:#9fe4c4; }
-        .thumb-camera-stage .thumb-stage-hint { position:absolute; bottom:0; left:0; right:0; padding:12px 14px; background:rgba(0,0,0,.72); color:#f4f4f4; font-size:11px; line-height:1.5; text-align:center; pointer-events:none; }
-        .thumb-camera-stage .thumb-stage-spinner { position:absolute; inset:0; display:grid; place-items:center; color:white; pointer-events:none; }
-        .thumb-camera-status { display:flex; align-items:center; justify-content:space-between; gap:10px; color:#637b88; font-size:11px; line-height:1.5; }
-        .thumb-progress-track { height:5px; width:100%; overflow:hidden; border-radius:8px; background:#e9efef; }
-        .thumb-progress-track span { display:block; height:100%; border-radius:8px; background:#0b8977; transition:width .18s ease; }
-        .thumb-result-frame { width:min(100%, 390px); height:min(56vh, 450px); min-height:300px; margin:0 auto; display:grid; place-items:center; overflow:hidden; border-radius:13px; background:#e9e9e9; }
-        .thumb-result-frame img { width:100%; height:100%; object-fit:contain; display:block; }
-        .thumb-result-note { display:flex; align-items:flex-start; gap:8px; padding:11px 12px; border-radius:9px; background:#eff9f2; color:#426b54; font-size:11px; line-height:1.5; }
-        .thumb-result-note svg { flex:0 0 auto; margin-top:1px; color:#17956c; }
-        .thumb-result-actions { display:flex; flex-wrap:wrap; gap:9px; }
-        .thumb-result-actions .btn { flex:1 1 auto; justify-content:center; }
-        .thumb-light-row { display:flex; justify-content:center; }
-        .thumb-light-row .btn { font-size:11px; }
-        @media (max-width: 520px) {
-          .thumb-camera-stage, .thumb-result-frame { width:100%; height:min(54vh, 430px); min-height:280px; }
-          .thumb-camera-stage .thumb-live-oval { width:48%; height:36%; }
-          .thumb-result-actions { display:grid; grid-template-columns:1fr 1fr; }
-          .thumb-result-actions .btn:last-child { grid-column:1 / -1; }
-        }
-      `}</style>
+  if (isThumb) {
+    const message = hints[retryReason || liveHint] || hints.align;
+    const limited = review.current?.quality.reason === 'limited';
+    const closeUp = Boolean(review.current?.closeUp);
+    const hasPrint = Boolean(review.current?.impression);
+    const canAttach = hasPrint || Boolean(showOriginal && review.current?.canKeepPhoto);
+    let note = 'Check the ridge lines before using this print.';
+    if (showOriginal) {
+      note = canAttach
+        ? 'Original thumb photo. Review it before attaching.'
+        : 'Photo captured. The ridge detail is too faint. Try another photo.';
+      if (review.current?.quality.reason === 'framing') note = hints.framing;
+    } else if (closeUp) {
+      note = limited && !review.current?.quality.broadDetail
+        ? 'Close-up. Some lines are faint. Move back to include the whole thumb pad.'
+        : 'Ridges visible across this close-up. Move back for the whole thumb pad.';
+    } else if (limited && review.current?.washedOut) {
+      note = 'Partial print. Glare hides detail in the centre. Try soft light from one side.';
+    } else if (limited) {
+      note = 'Partial print. Only some lines are clear in this photo.';
+    }
+    return (
+      <Modal
+        title="Thumb impression"
+        onClose={onClose}
+        className="thumb-camera-modal"
+        shadeClassName="thumb-camera-modal-shade"
+      >
+        <style>{`
+          .thumb-camera-modal-shade { padding:0 !important; background:#000 !important; backdrop-filter:none !important; align-items:stretch !important; justify-content:stretch !important; }
+          .thumb-camera-modal { width:100vw !important; max-width:none !important; height:100dvh !important; max-height:100dvh !important; min-height:100dvh; border-radius:0 !important; overflow-y:auto !important; background:#000 !important; color:#fff !important; box-shadow:none !important; }
+          .thumb-camera-modal .modal-header { display:none !important; }
+          .thumb-camera-modal .modal-body.thumb-screen-body { display:block; min-height:100%; padding:calc(env(safe-area-inset-top, 0px) + 10px) 16px calc(env(safe-area-inset-bottom, 0px) + 16px); background:#000; color:#fff; }
+          .thumb-camera-workflow { display:flex; flex-direction:column; gap:15px; width:100%; min-height:calc(100dvh - 28px); color:#fff; }
+          .thumb-screen-header { display:grid; grid-template-columns:44px 1fr 44px; align-items:center; min-height:48px; gap:8px; }
+          .thumb-screen-heading { text-align:center; min-width:0; }
+          .thumb-screen-heading h2 { margin:0; color:#fff; font-family:Georgia, 'Times New Roman', serif; font-size:clamp(23px, 5vw, 30px); font-weight:500; line-height:1.15; }
+          .thumb-screen-icon { display:grid; place-items:center; width:42px; height:42px; padding:0; border:0; border-radius:50%; color:#fff; background:transparent; cursor:pointer; }
+          .thumb-screen-icon:disabled { opacity:.55; cursor:default; }
+          .thumb-camera-stage { position:relative; width:calc(100% + 32px); height:clamp(380px, 52dvh, 820px); margin:0 -16px; overflow:hidden; background:#111; }
+          .thumb-camera-stage video { display:block; width:100%; height:100%; object-fit:cover; object-position:center center; }
+          .thumb-camera-stage::after { content:""; position:absolute; inset:0; pointer-events:none; background:linear-gradient(180deg,rgba(0,0,0,.55),transparent 26%,transparent 74%,rgba(0,0,0,.42)); }
+          .thumb-live-oval { position:absolute; z-index:2; left:50%; top:53%; width:58%; height:61%; transform:translate(-50%,-50%); border:3px solid #d7a91f; border-radius:50%; box-shadow:0 0 0 999px rgba(0,0,0,.42),0 0 18px rgba(220,174,35,.22); pointer-events:none; }
+          .thumb-live-oval.in-focus { border-color:#71e0a5; }
+          .thumb-instruction-block.thumb-retry { padding:10px; border:1px solid #a35942; border-radius:12px; }
+          .thumb-retry strong { display:flex; align-items:center; justify-content:center; gap:7px; color:#ffb599; }
+          .thumb-native { text-align:center; }
+          .thumb-native .btn { border:1px solid #888; color:#fff; background:#151515; }
+          .thumb-native p { margin:5px 0 0; color:#ddd; font-size:13px; }
+          .thumb-stage-instruction { position:absolute; z-index:3; top:20px; left:50%; transform:translateX(-50%); width:90%; text-align:center; color:#fff; text-shadow:0 2px 8px #000; pointer-events:none; }
+          .thumb-stage-instruction strong { display:block; font-size:clamp(17px, 4vw, 22px); font-weight:700; line-height:1.3; }
+          .thumb-stage-spinner { position:absolute; z-index:4; inset:0; display:grid; place-items:center; background:#0005; color:#fff; }
+          .thumb-instruction-block { text-align:center; color:#d7d7d7; padding:0 4px; font-size:14px; line-height:1.55; }
+          .thumb-instruction-block p { margin:0; }
+          .thumb-capture-button { width:100%; min-height:64px; display:flex; align-items:center; justify-content:center; gap:10px; border:1px solid #e7bd38; border-radius:14px; background:#dfb12b; color:#17130a; font-size:19px; font-weight:800; cursor:pointer; box-shadow:0 5px 14px rgba(0,0,0,.28); }
+          .thumb-capture-button:disabled { opacity:.55; cursor:not-allowed; }
+          .thumb-lighting-hint { margin-top:-7px; color:#e7c45d; text-align:center; font-size:12px; line-height:1.4; }
+          .thumb-result-frame { display:grid; grid-template:minmax(0,1fr) / minmax(0,1fr); width:100%; height:clamp(320px, 52dvh, 820px); min-height:320px; padding:10px; overflow:hidden; border-radius:22px; background:#fff; }
+          .thumb-result-frame img { display:block; width:100%; height:100%; min-width:0; min-height:0; object-fit:contain; }
+          .thumb-result-note { display:flex; align-items:center; gap:13px; padding:15px 14px; border-radius:15px; font-size:15px; line-height:1.45; }
+          .thumb-result-note.good { background:#00170e; color:#f1fff8; }
+          .thumb-result-note.review { background:#261f10; color:#ffeab7; }
+          .thumb-result-note.poor { background:#210805; color:#fff1ef; }
+          .thumb-result-note svg { flex:0 0 auto; width:28px; height:28px; }
+          .thumb-result-note.good svg { color:#71e0a5; }
+          .thumb-result-note.poor svg { color:#ff8e83; }
+          .thumb-result-note strong { display:block; font-size:15px; font-weight:500; }
+          .thumb-result-actions { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+          .thumb-result-actions .btn { min-height:60px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px; padding:8px 10px; border-radius:13px; white-space:normal; text-align:center; font-size:15px; line-height:1.2; }
+          .thumb-camera-modal .thumb-result-actions .btn.secondary { border:1px solid #aaa; background:#050505; color:#fff; }
+          .thumb-camera-modal .thumb-result-actions .btn.primary { border:1px solid #e7bd38; background:#dfb12b; color:#17130a; }
+          .thumb-camera-error { margin:0 0 2px; }
+          .thumb-camera-error .notice { background:#24100d; border-color:#6c322a; color:#ffe4df; }
+          .thumb-camera-modal .btn:focus-visible, .thumb-camera-modal button:focus-visible { outline:3px solid #fff; outline-offset:3px; }
+          @media (min-width:801px) {
+            .thumb-camera-workflow { max-width:560px; margin:0 auto; }
+            .thumb-camera-stage { width:min(100%, 420px); height:min(52dvh, 480px); min-height:360px; margin:0 auto; border-radius:18px; }
+            .thumb-result-frame { width:min(100%, 440px); height:min(48dvh, 460px); min-height:320px; margin:0 auto; }
+            .thumb-instruction-block, .thumb-capture-button, .thumb-result-note, .thumb-result-actions { width:100%; max-width:520px; margin-left:auto; margin-right:auto; }
+            .thumb-capture-button { align-self:center; }
+          }
+          @media (max-height:700px) {
+            .thumb-camera-workflow { gap:10px; }
+          }
+          @media (max-width:800px) and (max-height:700px) {
+            .thumb-camera-stage { height:43dvh; min-height:250px; }
+            .thumb-result-frame { height:42dvh; min-height:250px; }
+          }
+          @media (min-width:801px) and (max-height:700px) {
+            .thumb-camera-stage { width:min(100%, 330px); height:min(52dvh, 340px); min-height:280px; }
+            .thumb-result-frame { width:min(100%, 350px); height:min(42dvh, 340px); min-height:260px; }
+          }
+          @media (max-width:380px) {
+            .thumb-camera-modal .modal-body.thumb-screen-body { padding-left:12px; padding-right:12px; }
+            .thumb-camera-stage { width:calc(100% + 24px); margin-left:-12px; margin-right:-12px; }
+            .thumb-result-actions { gap:8px; }
+            .thumb-result-actions .btn { font-size:13px; }
+          }
+          @media (prefers-reduced-motion: reduce) { .thumb-camera-modal * { scroll-behavior:auto !important; } }
+        `}</style>
 
-      <div className="modal-body">
-        {error && <Notice error>{error}</Notice>}
-
-        {isThumb ? (
+        <div className="modal-body thumb-screen-body">
           <div className="thumb-camera-workflow">
+            <header className="thumb-screen-header">
+              <button
+                type="button"
+                className="thumb-screen-icon"
+                aria-label="Go back"
+                onClick={onClose}
+              >
+                <ArrowLeft size={30} />
+              </button>
+              <div className="thumb-screen-heading">
+                <h2>Thumb impression</h2>
+              </div>
+              <button
+                type="button"
+                className="thumb-screen-icon"
+                aria-label={torch ? 'Turn camera light off' : 'Turn camera light on'}
+                disabled={Boolean(blob) || !ready || processing}
+                onClick={toggleLight}
+              >
+                <Flashlight size={27} />
+              </button>
+            </header>
+
+            {error && <div className="thumb-camera-error"><Notice error>{error}</Notice></div>}
+
+            <div className="thumb-camera-stage" aria-label={status} style={{ display: blob || !live ? 'none' : 'block' }}>
+              <video ref={video} playsInline muted />
+              {ready && (
+                <>
+                  <div className="thumb-stage-instruction">
+                    <strong>Place the thumb inside the oval</strong>
+                  </div>
+                  <div ref={oval} className={'thumb-live-oval' + (liveHint === 'ready' ? ' in-focus' : '')} />
+                </>
+              )}
+              {!ready && !error && <div className="thumb-stage-spinner"><Spinner /></div>}
+            </div>
+
             {blob ? (
               <>
                 <div className="thumb-result-frame">
-                  <img src={url} alt="Enhanced thumb impression" />
+                  <img src={url} alt={showOriginal ? 'Original thumb photo' : 'Processed fingerprint impression'} />
                 </div>
-                <div className="thumb-result-note" role="status">
-                  <Check size={16} />
-                  <span>
-                    <strong>Scan complete.</strong> Check that the fingerprint lines are clear before using this print.
-                  </span>
+                <div className={'thumb-result-note ' + (showOriginal || limited ? 'review' : 'good')} role="status">
+                  {showOriginal || limited ? <CameraIcon size={25} /> : <Check size={27} />}
+                  <strong>{note}</strong>
                 </div>
                 <div className="thumb-result-actions">
-                  <button className="btn secondary" type="button" onClick={() => setInverted((value) => !value)}>
-                    <Sun size={16} />
-                    Swap black and white
+                  <button className="btn secondary" type="button" disabled={processing} onClick={retake}>
+                    <RotateCcw size={19} />
+                    <strong>Try again</strong>
                   </button>
-                  <button className="btn secondary" type="button" onClick={retake}>
-                    <RotateCcw size={16} />
-                    Try again
-                  </button>
-                  <button className="btn primary" type="button" onClick={acceptCapture}>
-                    <Check size={16} />
-                    Use this print
-                  </button>
+                  {canAttach && (
+                    <button className="btn primary" type="button" disabled={processing} onClick={acceptCapture}>
+                      <Check size={20} />
+                      <strong>{showOriginal ? 'Use thumb photo' : closeUp ? 'Use close-up' : limited ? 'Use partial print' : 'Use this print'}</strong>
+                    </button>
+                  )}
+                  {hasPrint && review.current.original && (
+                    <button className="btn secondary" type="button" disabled={processing} onClick={switchPhoto}>
+                      <strong>{showOriginal ? 'View enhanced print' : 'View original photo'}</strong>
+                    </button>
+                  )}
+                  {!showOriginal && hasPrint && (
+                    <button className="btn secondary" type="button" disabled={processing} onClick={swapPolarity}>
+                      <Sun size={18} />
+                      <strong>Swap black and white</strong>
+                    </button>
+                  )}
                 </div>
               </>
             ) : (
               <>
-                <div className="thumb-camera-stage">
-                  <video ref={video} playsInline muted />
-                  {ready && (
-                    <>
-                      <div
-                        className={
-                          'thumb-live-oval' +
-                          (progress > 0 ? ' detected' : '') +
-                          (progress >= 1 ? ' ready' : '')
-                        }
-                      />
-                      <div className={'thumb-live-message' + (progress > 0 ? ' detected' : '')}>
-                        {processing ? 'Taking the photo...' : progress >= 1 ? 'Scan complete' : 'Position your thumb'}
-                      </div>
-                      <div className="thumb-stage-hint">
-                        Keep your face outside the guide. Place only the thumb pad close to the lens, inside the oval, and hold it still in bright even light.
-                      </div>
-                    </>
-                  )}
-                  {!ready && !error && <div className="thumb-stage-spinner"><Spinner /></div>}
+                <div className={'thumb-instruction-block' + (retryReason ? ' thumb-retry' : '')} role="status">
+                  {retryReason && <strong><AlertCircle size={17} /> Print could not be captured.</strong>}
+                  <p>{message}</p>
                 </div>
-                <div className="thumb-camera-status" role="status" aria-live="polite">
-                  <span>{status}</span>
-                  <span>{Math.round(progress * 100)}%</span>
-                </div>
-                <div className="thumb-progress-track" aria-hidden="true">
-                  <span style={{ width: `${Math.round(progress * 100)}%` }} />
-                </div>
-                <div className="thumb-light-row">
-                  <button className="btn secondary" type="button" onClick={toggleLight} disabled={!ready}>
-                    <Flashlight size={16} />
-                    {torchAvailable ? (torch ? 'Turn light off' : 'Turn light on') : 'Lighting tips'}
+                {live && !error ? (
+                  <button
+                    type="button"
+                    className="thumb-capture-button"
+                    disabled={!ready || processing}
+                    onClick={() => captureThumb()}
+                  >
+                    {processing ? <Spinner /> : <CameraIcon size={23} />}
+                    {processing ? 'Checking ridge detail…' : 'Take photo now'}
                   </button>
+                ) : (
+                  <button type="button" className="btn secondary" disabled={processing} onClick={retake}>
+                    <RotateCcw size={16} /> Reopen live camera
+                  </button>
+                )}
+                <div className="thumb-native">
+                  <input
+                    ref={nativeInput}
+                    type="file"
+                    hidden
+                    accept="image/*"
+                    capture="environment"
+                    aria-label="Close-up fingerprint photo"
+                    onCancelCapture={retake}
+                    onChange={(event) => {
+                      const file = event.target.files?.[0];
+                      if (file) captureThumb(file);
+                      else retake();
+                    }}
+                  />
+                  <button type="button" className="btn secondary" disabled={processing} onClick={openPhoneCamera}>
+                    <CameraIcon size={17} /> {processing && !live ? 'Checking photo…' : 'Take or choose a close-up photo'}
+                  </button>
+                  <p>On a phone, centre the whole print in the photo and tap it to focus.</p>
                 </div>
+                {lightingHint && <div className="thumb-lighting-hint">{lightingHint}</div>}
               </>
             )}
           </div>
-        ) : (
-          <>
-            <div className="camera-view">
-              <video ref={video} playsInline muted style={{ display: blob ? 'none' : 'block' }} />
-              {blob ? <img src={url} alt="Captured image" /> : null}
-              {!ready && !error && <Spinner />}
-            </div>
-            <div className="button-row camera-buttons">
-              {blob ? (
-                <>
-                  <button className="btn secondary" type="button" onClick={retake}>
-                    <RotateCcw size={16} /> Retake
-                  </button>
-                  <button className="btn primary" type="button" onClick={acceptCapture}>
-                    <Check size={16} /> Use image
-                  </button>
-                </>
-              ) : (
-                <>
-                  {torchAvailable && (
-                    <button className="btn secondary" type="button" onClick={toggleLight}>
-                      <Flashlight size={16} /> {torch ? 'Light off' : 'Light'}
-                    </button>
-                  )}
-                  <button className="btn primary" type="button" disabled={!ready || processing} onClick={capturePhoto}>
-                    {processing ? <Spinner /> : <CameraIcon size={17} />} Capture
-                  </button>
-                </>
-              )}
-            </div>
-          </>
-        )}
+        </div>
+      </Modal>
+    );
+  }
 
-        {isThumb && blob && (
-          <small className="camera-disclosure">
-            Camera-enhanced thumb impression image. This does not verify a person’s identity or create a biometric match.
-          </small>
-        )}
+  return (
+    <Modal title="Take photo" onClose={onClose}>
+      <div className="modal-body">
+        {error && <Notice error>{error}</Notice>}
+        <div className="camera-view" aria-label={status}>
+          <video ref={video} playsInline muted style={{ display: blob ? 'none' : 'block' }} />
+          {blob ? <img src={url} alt="Captured image" /> : null}
+          {!ready && !error && <Spinner />}
+        </div>
+        <div className="button-row camera-buttons">
+          {blob ? (
+            <>
+              <button className="btn secondary" type="button" onClick={retake}>
+                <RotateCcw size={16} /> Retake
+              </button>
+              <button className="btn primary" type="button" onClick={acceptCapture}>
+                <Check size={16} /> Use image
+              </button>
+            </>
+          ) : (
+            <>
+              {torchAvailable && (
+                <button className="btn secondary" type="button" onClick={toggleLight}>
+                  <Flashlight size={16} /> {torch ? 'Light off' : 'Light'}
+                </button>
+              )}
+              <button
+                className="btn primary"
+                type="button"
+                disabled={!ready || processing}
+                onClick={capturePhoto}
+              >
+                {processing ? <Spinner /> : <CameraIcon size={17} />} Capture
+              </button>
+            </>
+          )}
+        </div>
       </div>
     </Modal>
   );

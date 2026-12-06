@@ -51,7 +51,6 @@ export function NewEntry({ user, shop, connected, onOpen, onDirtyChange }) {
     }),
     [scannerPreview, setScannerPreview] = useState(null);
   const inputPhoto = useRef(null),
-    inputThumb = useRef(null),
     cnic = useRef(null),
     key = useRef(crypto.randomUUID()),
     cache = useRef(new Map()),
@@ -505,14 +504,6 @@ export function NewEntry({ user, shop, connected, onOpen, onDirtyChange }) {
                     <button
                       type="button"
                       className="btn secondary small"
-                      onClick={() => inputThumb.current.click()}
-                    >
-                      <Upload size={15} />
-                      Upload
-                    </button>
-                    <button
-                      type="button"
-                      className="btn secondary small"
                       onClick={openScanner}
                     >
                       <ScanLine size={15} />
@@ -582,16 +573,6 @@ export function NewEntry({ user, shop, connected, onOpen, onDirtyChange }) {
               e.target.value = '';
             }}
           />
-          <input
-            ref={inputThumb}
-            hidden
-            type="file"
-            accept="image/jpeg,image/png,image/webp"
-            onChange={(e) => {
-              if (e.target.files[0]) addThumb(e.target.files[0], 'ink');
-              e.target.value = '';
-            }}
-          />
         </fieldset>
         {entryClosed && (
           <Notice error>
@@ -629,7 +610,9 @@ export function NewEntry({ user, shop, connected, onOpen, onDirtyChange }) {
       {capture && (
         <Camera
           kind={capture}
-          onCapture={(file) => (capture === 'photo' ? addPhoto(file) : addThumb(file, 'camera'))}
+          onCapture={(file, source) =>
+            capture === 'photo' ? addPhoto(file) : addThumb(file, source || 'camera')
+          }
           onClose={() => setCapture(null)}
         />
       )}

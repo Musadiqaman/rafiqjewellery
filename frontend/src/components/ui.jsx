@@ -412,7 +412,15 @@ export function Field({ label, children, required = false, hint }) {
     </label>
   );
 }
-export function Modal({ title, subtitle, children, onClose, wide = false }) {
+export function Modal({
+  title,
+  subtitle,
+  children,
+  onClose,
+  wide = false,
+  className = '',
+  shadeClassName = '',
+}) {
   const ref = useRef(null),
     close = useRef(onClose);
   close.current = onClose;
@@ -450,13 +458,13 @@ export function Modal({ title, subtitle, children, onClose, wide = false }) {
   }, []);
   return createPortal(
     <div
-      className="modal-shade"
+      className={'modal-shade ' + shadeClassName}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <div
-        className={'modal ' + (wide ? 'wide' : '')}
+        className={'modal ' + (wide ? 'wide ' : '') + className}
         role="dialog"
         aria-modal="true"
         aria-label={title}
